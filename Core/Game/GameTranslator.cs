@@ -21,6 +21,28 @@ public sealed class GameJobOptions
 
     /// <summary>Parallel workers for this job. 0 = take the value from settings.</summary>
     public int Workers { get; init; }
+
+    /// <summary>
+    /// Game profile in force, or null for the plain line-per-line mode. A profile adds the
+    /// game's own role and rules to the prompt and its splitting settings — which is what
+    /// keeps a 1811-character localisation line from being truncated by the model.
+    /// </summary>
+    public GameProfile? Profile { get; init; }
+
+    /// <summary>
+    /// Translation memory. When set, every finished line is remembered and any line whose
+    /// (file, key, source) is already known is taken from the memory without a request — the
+    /// reason a mod update with ten new lines costs ten translations, not twenty thousand.
+    /// Null = no memory (plain translation of everything).
+    /// </summary>
+    public TranslationMemory? Memory { get; init; }
+
+    /// <summary>
+    /// Put every scanned file into one shared queue instead of the default one-worker-per-file
+    /// loop. Files are handled one after another by the pool, so a job of five files behaves
+    /// like one job with five times the lines — and one file cannot finish out of order.
+    /// </summary>
+    public bool SingleQueue { get; init; }
 }
 
 public sealed class GameJobResult
@@ -34,6 +56,15 @@ public sealed class GameJobResult
     public int Skipped { get; set; }
     public TimeSpan Duration { get; set; }
     public string OutputFolder { get; set; } = "";
+
+    /// <summary>Lines served from the memory instead of being sent to the model.</summary>
+    public int FromMemory { get; set; }
+
+    /// <summary>Lines replaced by memory entries — reported so the saving is verifiable.</summary>
+    public int MemoryHits { get; set; }
+
+    /// <summary>Long lines that were split into sentence groups.</summary>
+    public int SplitLines { get; set; }
 }
 
 public sealed class GameProgressReport
@@ -79,7 +110,11 @@ public sealed class GameTranslator
         result.OutputFolder = opt.OutputFolder;
 
         var scan = GameScanner.Scan(opt.Folder, opt.IncludeSubfolders, opt.OutputFolder);
-        var files = opt.OnlySelectedFiles && opt.SelectedPaths.Count > 0
+
+        // SingleQueue means "everything in one go": the file list selection is ignored on
+        // purpose. The user asked for a queue — a queue that quietly skipped the files they
+        // did not click would be the opposite of what was asked.
+        var files = !opt.SingleQueue && opt.OnlySelectedFiles && opt.SelectedPaths.Count > 0
             ? scan.Files.Where(f => opt.SelectedPaths.Contains(f.Path, StringComparer.OrdinalIgnoreCase)).ToList()
             : scan.Files;
 
@@ -140,6 +175,8 @@ public sealed class GameTranslator
                         result.Failed += outcome.Failed;
                         result.Skipped += outcome.Skipped;
                         result.Lines += outcome.Lines;
+                        result.FromMemory += outcome.FromMemory;
+                        result.SplitLines += outcome.SplitLines;
                         if (!outcome.Ok) result.FilesFailed++;
                     }
 
@@ -184,6 +221,8 @@ public sealed class GameTranslator
     {
         public bool Ok = true;
         public int Lines, Translated, Unsure, Failed, Skipped;
+        public int FromMemory;
+        public int SplitLines;
     }
 
     private sealed class StepReport
@@ -250,7 +289,7 @@ public sealed class GameTranslator
         using var client = new TranslationClient(_cfg, new[] { apiKey });
         var profile = PromptBuilder.Resolve(opt.PromptId, "game");
         var source = _cfg.SourceLanguageResolved(opt.SourceLanguage);
-        var systemPrompt = BuildSystemPrompt(source, lang, profile);
+        var systemPrompt = BuildSystemPrompt(source, lang, profile, opt.Profile);
 
         await using var writer = new StreamWriter(outputPath, append: startFrom > 0, new UTF8Encoding(false));
         if (startFrom == 0)
@@ -261,6 +300,13 @@ public sealed class GameTranslator
         var batchSize = Math.Max(1, _cfg.BatchSize);
         var index = startFrom;
 
+        // A profile may override the batch size: its own pipeline was tuned on that game's
+        // files, and a profile that sets 10 should not be silently overruled by a global 25.
+        if (opt.Profile is { BatchSize: > 0 }) batchSize = opt.Profile.BatchSize;
+
+        var split = opt.Profile?.Split;
+        var splitOn = split is { Enabled: true };
+
         while (index < file.Count)
         {
             ct.ThrowIfCancellationRequested();
@@ -270,6 +316,8 @@ public sealed class GameTranslator
             var slice = file.Lines.GetRange(from, upto - from);
 
             // Lines with nothing to translate are copied verbatim, without a request.
+            // A line already in the translation memory is copied from there — no request,
+            // no cost. This is what makes a mod update cheap.
             var toSend = new List<TextLine>();
             foreach (var l in slice)
             {
@@ -278,14 +326,29 @@ public sealed class GameTranslator
                     l.Translated = l.Text;
                     l.Skipped = true;
                     outcome.Skipped++;
+                    continue;
                 }
-                else
+
+                var remembered = opt.Memory?.TryGet(file.Name, l.Key, l.Text);
+                if (remembered is not null)
                 {
-                    toSend.Add(l);
+                    l.Translated = remembered;
+                    l.Skipped = true;          // nothing left to do for this line
+                    outcome.FromMemory++;
+                    continue;
                 }
+
+                toSend.Add(l);
             }
 
-            if (toSend.Count > 0)
+            if (toSend.Count > 0 && splitOn)
+            {
+                // Long lines go through the sentence splitter: each group is a numbered unit,
+                // and the groups of one line are joined back together before the line is written.
+                await TranslateSplitAsync(client, systemPrompt, toSend, file, split!, outcome, ct)
+                    .ConfigureAwait(false);
+            }
+            else if (toSend.Count > 0)
             {
                 var userPrompt = BuildUserPrompt(toSend);
                 var answer = await client.CompleteAsync(systemPrompt, userPrompt, ct).ConfigureAwait(false);
@@ -311,6 +374,14 @@ public sealed class GameTranslator
                     if (parsed < toSend.Count)
                         Logger.Warn(global::Translapp.T.Format("{0} [linia {1}]: model zwrócił {2} z {3} linii — brakujące oznaczone.", file.Name, from + 1, parsed, toSend.Count));
                 }
+            }
+
+            // Remember what was translated, so a mod update does not pay for it again.
+            if (opt.Memory is not null)
+            {
+                foreach (var l in toSend)
+                    if (!l.Failed && l.Translated.Length > 0)
+                        opt.Memory.Remember(file.Name, l.Key, l.Text, l.Translated);
             }
 
             // The whole slice (translated + skipped) is written in the original order.
@@ -344,6 +415,178 @@ public sealed class GameTranslator
 
         Logger.Success(global::Translapp.T.Format("{0}: {1} linii → {2}", file.Name, file.Count, Path.GetFileName(outputPath)));
         return outcome;
+    }
+
+    /// <summary>
+    /// Translates a batch whose long lines have been split into sentence groups.
+    ///
+    /// A short line (at most SplitOver characters) is sent exactly as in the plain mode — no
+    /// extra cost, no change of format. Only a line that would be truncated by the model is
+    /// split, and its groups are numbered so they can be joined back in order:
+    ///
+    ///     §12.1§ first sentence group
+    ///     §12.2§ second sentence group
+    ///
+    /// A group that comes back missing is retried on its own once; if it still fails, the
+    /// whole line is marked failed and keeps its original text rather than being written
+    /// half-translated — a half sentence in a game is worse than an untranslated one.
+    /// </summary>
+    private async Task TranslateSplitAsync(
+        TranslationClient client, string systemPrompt, List<TextLine> batch,
+        GameFile file, SplitSettings split, FileOutcome outcome, CancellationToken ct)
+    {
+        var splitOver = split.EffectiveSplitOver;
+
+        // Which lines need splitting at all.
+        var longLines = batch.Where(l => SentenceSplitter.NeedsSplit(l.Text, splitOver)).ToList();
+        var shortLines = batch.Where(l => !SentenceSplitter.NeedsSplit(l.Text, splitOver)).ToList();
+
+        // 1. Short lines: the plain trusted path.
+        if (shortLines.Count > 0)
+        {
+            var answer = await client.CompleteAsync(systemPrompt, BuildUserPrompt(shortLines), ct)
+                .ConfigureAwait(false);
+
+            if (!answer.Ok)
+            {
+                Logger.Error(global::Translapp.T.Format("{0}: {1}", file.Name, answer.Error));
+                foreach (var l in shortLines) { l.Translated = l.Text; l.Failed = true; outcome.Failed++; }
+            }
+            else
+            {
+                ParseAnswer(answer.Text, shortLines);
+                foreach (var l in shortLines)
+                {
+                    if (l.Unsure) outcome.Unsure++;
+                    if (l.Failed) outcome.Failed++;
+                }
+            }
+        }
+
+        if (longLines.Count == 0) return;
+
+        // 2. Long lines: groups, in a separate request so the numbered format cannot be
+        // confused with the plain KEY,TEXT one.
+        var groups = new List<(TextLine Line, int Group, string Text)>();
+        foreach (var l in longLines)
+        {
+            var parts = SentenceSplitter.GroupSentences(l.Text, split.MaxUnit);
+            for (var g = 0; g < parts.Count; g++) groups.Add((l, g, parts[g]));
+        }
+
+        var chunks = SentenceSplitter.BuildChunks(groups, g => g.Text, split.MaxChars, split.MaxUnits);
+        var translated = new Dictionary<string, string>();
+
+        foreach (var chunk in chunks)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var system = systemPrompt + "\n\n" + SplitFormatContract();
+            var user = BuildSplitUserPrompt(chunk);
+            var answer = await client.CompleteAsync(system, user, ct).ConfigureAwait(false);
+
+            if (!answer.Ok)
+            {
+                // One retry per group below covers a transient failure; a systemic one must
+                // not be papered over with original text silently.
+                Logger.Error(global::Translapp.T.Format("{0}: {1}", file.Name, answer.Error));
+                continue;
+            }
+
+            foreach (var kv in ParseSplitAnswer(answer.Text))
+                translated[kv.Key] = kv.Value;
+        }
+
+        // 3. Join the groups of each long line back together.
+        foreach (var line in longLines)
+        {
+            var parts = SentenceSplitter.GroupSentences(line.Text, split.MaxUnit);
+            var built = new List<string>();
+            var complete = true;
+
+            for (var g = 0; g < parts.Count; g++)
+            {
+                var id = $"{line.Index}.{g}";
+                if (translated.TryGetValue(id, out var t) && t.Length > 0)
+                {
+                    built.Add(t.Trim());
+                    continue;
+                }
+
+                // Retry this one group alone — a dropped marker is common, a lost line is not
+                // acceptable.
+                var single = await client.CompleteAsync(systemPrompt + "\n\n" + SplitFormatContract(),
+                    BuildSplitUserPrompt(new List<(TextLine, int, string)> { (line, g, parts[g]) }), ct)
+                    .ConfigureAwait(false);
+
+                var retried = single.Ok ? ParseSplitAnswer(single.Text) : new Dictionary<string, string>();
+                if (retried.TryGetValue(id, out var t2) && t2.Length > 0)
+                    built.Add(t2.Trim());
+                else
+                    complete = false;
+            }
+
+            if (!complete || built.Count == 0)
+            {
+                line.Translated = line.Text;
+                line.Failed = true;
+                outcome.Failed++;
+            }
+            else
+            {
+                line.Translated = string.Join(" ", built);
+                outcome.SplitLines++;
+            }
+
+            if (line.Unsure) outcome.Unsure++;
+        }
+    }
+
+    /// <summary>
+    /// The contract for the numbered split format. Worded differently from the KEY,TEXT one on
+    /// purpose: a model given both contracts tends to answer in the first one it saw.
+    /// </summary>
+    private static string SplitFormatContract() => string.Join("\n", new[]
+    {
+        "FORMAT ODPOWIEDZI — NUMEROWANE FRAGMENTY:",
+        "1. Każdy fragment ma numer w postaci §N.M§ (numer linii kropka numer fragmentu).",
+        "2. Zwróć DOKŁADNIE te same numery, w tej samej kolejności, każdy w osobnej linii.",
+        "3. Nie łącz fragmentów, nie zmieniaj numerów, nie dodawaj komentarzy.",
+        "4. Fragment bez tłumaczenia zwróć z tym samym numerem i pustym tekstem.",
+        "5. Nie dodawaj znaczników markdown ani cudzysłowów."
+    });
+
+    private static string BuildSplitUserPrompt(List<(TextLine Line, int Group, string Text)> chunk)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"Przetłumacz {chunk.Count} fragmentów (numer §N.M§, gdzie N to linia, M to fragment):");
+        foreach (var g in chunk)
+            sb.Append('§').Append(g.Line.Index).Append('.').Append(g.Group).Append("§ ").Append(g.Text).Append('\n');
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Reads "§12.1§ tekst" lines into a map keyed by "12.1". A line whose number is not of
+    /// that shape is ignored rather than guessed at — a wrong join would put one paragraph's
+    /// sentence inside another's.
+    /// </summary>
+    private static Dictionary<string, string> ParseSplitAnswer(string answer)
+    {
+        var map = new Dictionary<string, string>();
+        var marker = new System.Text.RegularExpressions.Regex(@"^§(\d+)\.(\d+)§\s?");
+
+        foreach (var raw in answer.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith("```", StringComparison.Ordinal)) continue;
+
+            var m = marker.Match(line);
+            if (!m.Success) continue;
+
+            map[$"{m.Groups[1].Value}.{m.Groups[2].Value}"] = line[m.Length..].Trim();
+        }
+
+        return map;
     }
 
     private static void WriteSlice(StreamWriter writer, GameFile file, int from, int to)
@@ -392,9 +635,10 @@ public sealed class GameTranslator
         return true;
     }
 
-    private string BuildSystemPrompt(TargetLanguage? source, TargetLanguage lang, PromptProfile profile)
+    private string BuildSystemPrompt(TargetLanguage? source, TargetLanguage lang, PromptProfile profile,
+        GameProfile? gameProfile = null)
     {
-        return PromptBuilder.ForGame(profile, source, lang, _glossary, _cfg);
+        return PromptBuilder.ForGame(profile, source, lang, _glossary, _cfg, gameProfile);
     }
 
     private static string BuildUserPrompt(List<TextLine> batch)

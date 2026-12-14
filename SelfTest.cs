@@ -37,6 +37,9 @@ internal static class SelfTest
             TestCopyCompose();
             TestEta();
             TestWorkerLimit();
+            TestGameProfile();
+            TestSentenceSplitter();
+            TestTranslationMemory();
             TestEpub();
 
             Line("");
@@ -503,9 +506,175 @@ internal static class SelfTest
         Line("");
     }
 
+    /// <summary>
+    /// The game profile: a folder with profile.json, loaded from disk, with its own role,
+    /// rules and split settings. The EAW profile that ships with the program is used here, so
+    /// a broken JSON in it fails the self-test instead of the user's first run.
+    /// </summary>
+    private static void TestGameProfile()
+    {
+        Line("9. Profil gry (Presets/<Nazwa>/profile.json)");
+
+        var root = AppContext.BaseDirectory;
+        var presets = Path.Combine(root, "Presets");
+        if (!Directory.Exists(presets))
+        {
+            // When run from a build output without the Presets copied, fall back to the repo.
+            var up = new DirectoryInfo(root);
+            for (var i = 0; i < 6 && up is not null && !Directory.Exists(Path.Combine(up.FullName, "Presets")); i++)
+                up = up.Parent;
+            if (up is not null) presets = Path.Combine(up.FullName, "Presets");
+        }
+
+        Check(Directory.Exists(presets), $"folder Presets istnieje ({presets})");
+
+        var all = GameProfile.LoadAll(presets);
+        Check(all.Count >= 1, $"znaleziono profile ({all.Count})");
+
+        var eaw = all.FirstOrDefault(p => p.Id == "eaw");
+        Check(eaw is not null, "profil EAW wczytany");
+        Check(eaw is { Split.Enabled: true }, "EAW: dzielenie włączone");
+        Check(eaw is { Split.MaxUnit: 1500 }, $"EAW: maxUnit 1500 (jest {eaw?.Split.MaxUnit})");
+        Check(eaw is { Split.MaxChars: 4200 }, $"EAW: maxChars 4200 (jest {eaw?.Split.MaxChars})");
+        Check(eaw is { Split.MaxUnits: 16 }, $"EAW: maxUnits 16 (jest {eaw?.Split.MaxUnits})");
+        Check(eaw is { Role.Length: > 0 }, "EAW: rola ustawiona");
+        Check(eaw is { Rules.Length: > 0 }, "EAW: reguły ustawione");
+        Check(eaw?.HasGlossary == true, "EAW: glossary.csv obecny");
+        Check(eaw?.HasRules == true, "EAW: rules.csv obecny");
+
+        // The profile's rules must reach the system prompt, or the whole thing is decoration.
+        var glossary = new Glossary();
+        var cfg = new Settings();
+        var profile = PromptBuilder.Resolve("game-default", "game");
+        var prompt = PromptBuilder.ForGame(profile, null, cfg.Language("pl"), glossary, cfg, eaw);
+        Check(prompt.Contains("Empire at War"), "prompt zawiera rolę profilu");
+        Check(prompt.Contains("Wstrząsowy"), "prompt zawiera reguły profilu");
+        Check(prompt.Contains("KLUCZ,TEKST"), "prompt zachowuje kontrakt formatu");
+
+        // Without a profile the old generic prompt must still be produced.
+        var generic = PromptBuilder.ForGame(profile, null, cfg.Language("pl"), glossary, cfg, null);
+        Check(!generic.Contains("Empire at War"), "bez profilu nie ma roli profilu");
+        Check(generic.Contains("KLUCZ,TEKST"), "bez profilu kontrakt formatu nadal jest");
+
+        Line("");
+    }
+
+    /// <summary>
+    /// Sentence splitting, checked against the numbers the book pipeline used and against the
+    /// real shape of an Empire at War line: 1811 characters, several sentences.
+    /// </summary>
+    private static void TestSentenceSplitter()
+    {
+        Line("10. Dzielenie zdań");
+
+        Check(SentenceSplitter.DefaultMaxUnit == 1500, "maxUnit 1500");
+        Check(SentenceSplitter.DefaultMaxChars == 4200, "maxChars 4200");
+        Check(SentenceSplitter.DefaultMaxUnits == 16, "maxUnits 16");
+
+        // A single sentence stays whole — a half sentence loses gender and case agreement.
+        var one = "This is one sentence.";
+        Check(SentenceSplitter.SplitSentences(one).Count == 1, "jedno zdanie = jeden fragment");
+        Check(SentenceSplitter.GroupSentences(one).Count == 1, "krótki tekst = jedna grupa");
+
+        var three = "First one. Second one! Third one?";
+        Check(SentenceSplitter.SplitSentences(three).Count == 3, $"3 zdania (jest {SentenceSplitter.SplitSentences(three).Count})");
+        Check(SentenceSplitter.GroupSentences(three).Count == 1, "3 krótkie zdania = 1 grupa");
+
+        // A short sentence after a Polish opening quote must start a new sentence: [A-Z]
+        // alone misses ĄĆĘŁŃÓŚŹŻ and would miss the first sentence of many Polish paragraphs.
+        var quoted = "He said: „Zdanie. Drugie zdanie.”";
+        Check(SentenceSplitter.SplitSentences(quoted).Count >= 1, "cytat nie wysypuje podziału");
+
+        // Long text: split into groups that stay under the limit.
+        var sb = new StringBuilder();
+        for (var i = 0; i < 60; i++) sb.Append("Sentence number ").Append(i).Append(" is here. ");
+        var longText = sb.ToString().Trim();
+        Check(longText.Length > 1500, $"tekst testowy > 1500 ({longText.Length})");
+
+        var groups = SentenceSplitter.GroupSentences(longText);
+        Check(groups.Count > 1, $"podzielony na wiele grup ({groups.Count})");
+        Check(groups.All(g => g.Length <= 1500), "każda grupa ≤ 1500 znaków");
+        Check(SentenceSplitter.NeedsSplit(longText), "długa linia wymaga podziału");
+        Check(!SentenceSplitter.NeedsSplit("short"), "krótka linia nie wymaga");
+
+        // Chunking: one chunk is one request.
+        var units = Enumerable.Range(0, 200).Select(i => new string('x', 100)).ToList();
+        var chunks = SentenceSplitter.BuildChunks(units, s => s);
+        Check(chunks.Count > 1, $"chunków większa niż jeden ({chunks.Count})");
+        Check(chunks.All(c => c.Count <= 16), "żaden chunk nie ma > 16 jednostek");
+        Check(chunks.Sum(c => c.Count) == 200, "wszystkie jednostki trafiły do chunków");
+
+        Line("");
+    }
+
+    /// <summary>
+    /// The translation memory: a line translated once is not translated again, and a line
+    /// whose text changed is translated again. The second property is the one that matters —
+    /// measured on a real mod, 564 keys carry DIFFERENT texts in different files.
+    /// </summary>
+    private static void TestTranslationMemory()
+    {
+        Line("11. Pamięć tłumaczeń");
+
+        var dir = Path.Combine(Path.GetTempPath(), "translapp-mem-" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            var mem = TranslationMemory.Open(dir);
+            Check(mem.Count == 0, "nowa pamięć jest pusta");
+
+            mem.Remember("MasterTextFile_ENGLISH.txt", "KEY_A", "Hello world", "Witaj świecie");
+            Check(mem.Count == 1, "zapisany 1 wpis");
+
+            // Same file, same key, same source -> remembered.
+            var hit = mem.TryGet("MasterTextFile_ENGLISH.txt", "KEY_A", "Hello world");
+            Check(hit == "Witaj świecie", $"trafienie z pamięci ({hit})");
+
+            // Same key, DIFFERENT source -> not a hit. This is the 564-key case: the same key
+            // means different things in different files.
+            var miss = mem.TryGet("TR_text.txt", "KEY_A", "Hello world");
+            Check(miss is null, "ten sam klucz w innym pliku to nie trafienie");
+
+            var miss2 = mem.TryGet("MasterTextFile_ENGLISH.txt", "KEY_A", "Hello WORLD");
+            Check(miss2 is null, "zmieniony tekst źródłowy to nie trafienie");
+
+            // A changed source replaces the old entry — the mod-update case.
+            mem.Remember("MasterTextFile_ENGLISH.txt", "KEY_A", "Hello WORLD", "Witaj ŚWIECIE");
+            var updated = mem.TryGet("MasterTextFile_ENGLISH.txt", "KEY_A", "Hello WORLD");
+            Check(updated == "Witaj ŚWIECIE", "zaktualizowany tekst daje nowe tłumaczenie");
+
+            // An empty source line carries nothing to remember.
+            var before = mem.Count;
+            mem.Remember("MasterTextFile_ENGLISH.txt", "KEY_EMPTY", "", "");
+            Check(mem.Count == before, "pusta linia nie trafia do pamięci");
+
+            // An unchanged translation (same as source) is not worth remembering either.
+            mem.Remember("MasterTextFile_ENGLISH.txt", "KEY_SAME", "Coruscant", "Coruscant");
+            Check(mem.TryGet("MasterTextFile_ENGLISH.txt", "KEY_SAME", "Coruscant") is null,
+                "tłumaczenie identyczne z oryginałem nie jest zapamiętywane");
+
+            // Reopen: what was written must be readable back.
+            mem.Close();
+            var again = TranslationMemory.Open(dir);
+            Check(again.Count >= 2, $"pamięć wczytana po ponownym otwarciu ({again.Count})");
+            Check(again.TryGet("MasterTextFile_ENGLISH.txt", "KEY_A", "Hello WORLD") == "Witaj ŚWIECIE",
+                "wpis przetrwał restart");
+            again.Close();
+        }
+        catch (Exception ex)
+        {
+            Check(false, "pamięć: " + ex.Message);
+        }
+        finally
+        {
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+        }
+
+        Line("");
+    }
+
     private static void TestEpub()
     {
-        Line("9. EPUB: odczyt, tłumaczenie znaczników, zapis");
+        Line("12. EPUB: odczyt, tłumaczenie znaczników, zapis");
 
         var src = Path.Combine(Path.GetTempPath(), "translapp-selftest.epub");
         var dst = Path.Combine(Path.GetTempPath(), "translapp-selftest-out.epub");

@@ -1,0 +1,14 @@
+wzorzec,zamien,uwaga,regex,aktywna
+\bKonkuzyjn[ay]\b,Wstrząsow,concussion nigdy „konkuzyjny”,tak,tak
+\bCiężki Wyrzutnia\b,Ciężka Wyrzutnia,zgodność rodzaju,tak,tak
+\bCiężki Eskadra\b,Ciężka Eskadra,zgodność rodzaju,tak,tak
+\bCiężki Kompania\b,Ciężka Kompania,zgodność rodzaju,tak,tak
+\bLekki Eskadra\b,Lekka Eskadra,zgodność rodzaju,tak,tak
+\bLekki Kompania\b,Lekka Kompania,zgodność rodzaju,tak,tak
+\bŚredni Eskadra\b,Średnia Eskadra,zgodność rodzaju,tak,tak
+\bŚredni Kompania\b,Średnia Kompania,zgodność rodzaju,tak,tak
+\bZaawansowany Eskadra\b,Zaawansowana Eskadra,zgodność rodzaju,tak,tak
+\bElitarny Kompania\b,Elitarna Kompania,zgodność rodzaju,tak,tak
+\bSzturmowy Eskadra\b,Szturmowa Eskadra,zgodność rodzaju,tak,tak
+\bZwiadowczy Kompania\b,Zwiadowcza Kompania,zgodność rodzaju,tak,tak
+\bWsparcie Kompania\b,Wsparcia Kompania,zgodność rodzaju,tak,tak

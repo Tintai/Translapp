@@ -14,8 +14,12 @@ mkdir -p "$PKG"
 cp publish/win-x64/Translapp.exe "$PKG/"
 cp README.md "$PKG/"
 
-# Presets sa danymi uzytkownika i NIE trafiaja do paczki. Program nie ma wlasnej
-# terminologii — pusty folder tworzy sie przy pierwszym uzyciu.
+# Only SHIPPED profiles: a folder with profile.json is program data (the game's own role,
+# rules, split settings). A user preset (Presets/StarWars) has no profile.json and stays
+# out of the package — that is the user's translation work.
+if [ -d publish/win-x64/Presets ]; then
+  cp -r publish/win-x64/Presets "$PKG/"
+fi
 
 cd publish
 rm -f "Translapp-${VERSION}-win-x64.zip" "Translapp-${VERSION}-win-x64.zip.sha256"

@@ -1,4 +1,5 @@
 using System.Text;
+using Translapp.Core.Game;
 
 namespace Translapp.Core;
 
@@ -33,14 +34,27 @@ public static class PromptBuilder
     }
 
     /// <summary>System message for translating game/mod lines (KLUCZ,TEKST).</summary>
-    public static string ForGame(PromptProfile profile, TargetLanguage? source, TargetLanguage lang, Glossary glossary, Settings settings)
+    ///
+    /// When a game profile is in force its role and rules replace the generic ones: the profile
+    /// carries the instructions its own translation pipeline was written with (terminology
+    /// rules, style for mission descriptions, the [UNSURE] convention). The format contract
+    /// below stays the program's — a profile must not be able to break parsing.
+    public static string ForGame(PromptProfile profile, TargetLanguage? source, TargetLanguage lang,
+        Glossary glossary, Settings settings, GameProfile? gameProfile = null)
     {
         var sb = new StringBuilder();
 
-        sb.AppendLine(profile.Role.Trim().Length > 0
-            ? profile.Role.Trim()
+        var role = gameProfile is { Role.Length: > 0 } ? gameProfile.Role : profile.Role;
+        sb.AppendLine(role.Trim().Length > 0
+            ? role.Trim()
             : "Jesteś profesjonalnym tłumaczeniem gier wideo i modów.");
         sb.AppendLine();
+
+        if (gameProfile is { Rules.Length: > 0 })
+        {
+            sb.AppendLine(gameProfile.Rules.Trim());
+            sb.AppendLine();
+        }
 
         AppendRules(sb, profile);
 

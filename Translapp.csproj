@@ -13,8 +13,8 @@
     <ApplicationIcon>Assets\appicon.ico</ApplicationIcon>
 
     <!-- Version metadata lives in AppInfo.Version; build.sh passes it as -p:Version=... -->
-    <Version>1.21.4</Version>
-    <FileVersion>1.21.4.0</FileVersion>
+    <Version>1.22.0</Version>
+    <FileVersion>1.22.0.0</FileVersion>
     <Product>Translapp</Product>
     <Company>Aether</Company>
     <Copyright>Aether</Copyright>
@@ -58,7 +58,9 @@
          copy: they are data the user edits, not embedded resources. LocatePresets() looks
          for a Presets folder next to the exe. -->
     <None Include="Presets\**\*.csv" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Presets\**\profile.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Presets\**\*.csv" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="Presets\**\profile.json" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!--

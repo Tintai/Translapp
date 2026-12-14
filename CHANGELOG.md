@@ -1,3 +1,45 @@
+## 1.22.0
+
+Game profiles, sentence splitting, translation memory, queue.
+
+### Added
+
+- **Game profiles.** A profile is a folder under `Presets/` with `profile.json` (role, rules,
+  split settings) plus optional `glossary.csv` and `rules.csv`. Choosing one in the game tab
+  swaps in that game's own instructions — the ones its translation pipeline was written
+  with — and its splitting settings. Nothing is hard-coded: adding a game means adding a
+  folder. Ships with **Star Wars: Empire at War**, reconstructed from the original
+  `translate_eaw_mod.py` (role, terminology rules, `CIS → KNS`, `Concussion → Wstrząsowy`,
+  grammatical gender fixes) and 58 glossary terms.
+- **Sentence splitting for long lines.** Measured: one Empire at War planetary history line
+  is 1811 characters. Sent whole it is truncated by the model and comes back half
+  translated, with no error anywhere. A line longer than the threshold is cut into sentence
+  groups (`maxUnit` 1500) — never inside a sentence, because half a sentence loses gender
+  and case agreement — and groups are packed into requests of `maxChars` 4200 and
+  `maxUnits` 16. Numbers taken from the book pipeline that was proven on 20 000 lines.
+  A group that comes back missing is retried alone once; if it still fails the whole line
+  is marked failed and keeps its source text rather than being written half translated.
+- **Translation memory** (`translapp-memory.jsonl` next to the output). Every finished line
+  is remembered under **(file, key, source hash)** — not the key alone, because 564 keys in
+  one real mod carry different texts in different files. A mod update with ten new lines
+  costs ten translations, not twenty thousand. A line whose source text changed gets a new
+  hash and is translated again, replacing the old entry.
+- **Queue all files** checkbox: every scanned file goes into one job, ignoring the list
+  selection.
+- **Split preview** button: how many lines of the current scan exceed the limit, how they
+  would be cut, and a sample cut — computed on the real files, not described in prose.
+- Game profile, queue and memory switches are remembered between runs.
+
+### Verification
+
+- 119/119 `--selftest`, including 16 profile checks (the shipped EAW profile loads, its role
+  and rules reach the system prompt, the format contract is still there, and without a
+  profile the generic prompt is unchanged), 15 sentence-splitting checks and 10 memory checks.
+- End-to-end against a mock API on a file shaped like a real mod: 4 lines in, a 1800-char
+  line split into groups and rejoined (2909 chars out), `TEXT_EMPTY,` kept with its comma.
+- **Mod update measured:** change one line -> `fromMemory=1, translated=1`; run again ->
+  `fromMemory=2`, zero requests to the model.
+
 # Changelog
 
 ## 1.21.4

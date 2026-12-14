@@ -19,5 +19,13 @@ out.log
 .DS_Store
 Thumbs.db
 
-# User presets — translation data, never committed
-Presets/
+# User presets — translation data, never committed.
+#
+# Presets/** (not Presets/) so the directory itself stays visible and the exceptions below
+# can re-include the shipped game profile. Ignoring the directory would make the
+# exceptions impossible — git cannot re-include a file out of an excluded directory.
+Presets/**
+!Presets/EAW/
+!Presets/EAW/profile.json
+!Presets/EAW/glossary.csv
+!Presets/EAW/rules.csv

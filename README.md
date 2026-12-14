@@ -42,6 +42,10 @@ requires a lowercase continuation.
 | **Autoscroll** | Optional; jumps to the newest translated paragraph once per finished paragraph, so it never fights your own scrolling. |
 | **Time estimate** | Remaining time, paragraphs per minute and expected finish, based on this session's own rate (a resumed book does not inherit history). |
 | **Copy with translation** | `Ctrl+C`, a button or the context menu copies a paragraph together with its translation (or just one of the two). |
+| **Game profiles** | A folder under `Presets/` with `profile.json` (role, rules, split settings) plus optional glossary/rules. Ships with **Star Wars: Empire at War**, reconstructed from its original pipeline. |
+| **Sentence splitting** | A line over the threshold is cut into sentence groups (max 1500 chars) and packed into requests (max 4200 chars, 16 groups) — a 1811-char line is no longer truncated by the model. |
+| **Translation memory** | `translapp-memory.jsonl` next to the output, keyed by file + key + source hash. A mod update costs only the changed lines; a changed text is translated again. |
+| **Queue all files** | Translate every scanned file in one job instead of only the selected ones. |
 | **Glossary and repair rules** | `glossary.csv` and `rules.csv`, applied to every segment. Presets discovered from a `Presets/` folder. |
 | **Built-in prompts** | Six profiles, translated into the interface language (name, role, rules). Protected from deletion; duplicate to edit. |
 | **Crash log** | Full stack trace of every unhandled exception, in `%APPDATA%\Translapp\crash.log`. |

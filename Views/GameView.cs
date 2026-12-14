@@ -37,6 +37,13 @@ public sealed class GameView : UserControl
     private readonly CheckBox _subfolders = UiKit.Check("Podfoldery");
     private readonly CheckBox _skipTrivial = UiKit.Check("Pomiń linie bez tekstu");
     private readonly CheckBox _resume = UiKit.Check("Wznów przerwane");
+    private readonly CheckBox _queueAll = UiKit.Check("Wszystkie pliki w kolejce");
+    private readonly CheckBox _useMemory = UiKit.Check("Pamięć tłumaczeń (nie tłumacz ponownie)");
+    private readonly ComboBox _profileBox = new() { MinWidth = 300 };
+    private readonly TextBlock _profileInfo = UiKit.Dim("", 11);
+
+    private List<GameProfile> _profiles = new();
+    private GameProfile? _activeProfile;
 
     private readonly ListBox _filesList = new();
     private readonly TextBlock _scanInfo = UiKit.Dim("Wybierz katalog moda i kliknij „Skanuj”.");
@@ -104,6 +111,8 @@ public sealed class GameView : UserControl
         _subfolders.IsChecked = s.GameSubfolders;
         _skipTrivial.IsChecked = s.GameSkipTrivial;
         _resume.IsChecked = s.GameResume;
+        _queueAll.IsChecked = s.GameQueueAll;
+        _useMemory.IsChecked = s.GameUseMemory;
         _workers.Value = Math.Clamp(s.GameWorkers, 1, Settings.MaxWorkers);
     }
 
@@ -155,7 +164,22 @@ public sealed class GameView : UserControl
         var switches = new WrapPanel { Orientation = Orientation.Horizontal };
         switches.Children.Add(WithMargin(_subfolders, 0, 0, 18, 0));
         switches.Children.Add(WithMargin(_skipTrivial, 0, 0, 18, 0));
-        switches.Children.Add(_resume);
+        switches.Children.Add(WithMargin(_resume, 0, 0, 18, 0));
+        switches.Children.Add(WithMargin(_queueAll, 0, 0, 18, 0));
+        switches.Children.Add(_useMemory);
+
+        _queueAll.IsCheckedChanged += (_, _) => Track(() => Settings.Current.GameQueueAll = _queueAll.IsChecked == true);
+        _useMemory.IsCheckedChanged += (_, _) => Track(() => Settings.Current.GameUseMemory = _useMemory.IsChecked == true);
+
+        // ---- game profile ----
+        // Nothing is hard-coded: every folder under Profiles/ with a profile.json appears in
+        // the list. Choosing one swaps in that game's own role, rules and split settings.
+        _profileBox.SelectionChanged += (_, _) => OnProfileSelected();
+        _profileInfo.Margin = new Thickness(0, 2, 0, 0);
+        var profileField = UiKit.FieldRow("Profil gry", 8, _profileBox,
+            UiKit.Button("Odśwież", RefreshProfiles),
+            UiKit.Button("Podgląd dzielenia…", ShowSplitPreview));
+        RefreshProfiles();
 
         var editPrompts = UiKit.Button("Edytuj…", () => _ = EditPromptsAsync());
         editPrompts.VerticalAlignment = VerticalAlignment.Center;
@@ -196,6 +220,8 @@ public sealed class GameView : UserControl
         var optionsCard = UiKit.Card(UiKit.Column(10,
             UiKit.Field("Katalog źródłowy (mod / gra)", sourceRow),
             UiKit.Field("Katalog wyjściowy", outputRow),
+            profileField,
+            _profileInfo,
             optionRow,
             workersHint,
             switches
@@ -336,6 +362,69 @@ public sealed class GameView : UserControl
         catch (Exception ex)
         {
             CrashLog.Write("Views.GameView.RefreshCounters", ex);
+        }
+    }
+
+    // ---------------------------------------------------------------- game profile
+
+    /// <summary>
+    /// Fills the profile list from Profiles/. An empty list is not an error: the game tab then
+    /// works exactly as before, with the plain prompt and no splitting.
+    /// </summary>
+    private void RefreshProfiles()
+    {
+        // Profiles live next to the presets: an EAW folder holds profile.json (the game
+        // profile) and the usual glossary.csv / rules.csv. Discovered, never hard-coded —
+        // adding a game means adding a folder.
+        _profiles = GameProfile.LoadAll(PresetsRoot());
+
+        var previous = _profileBox.SelectedItem as string;
+        var names = new List<string> { T.S("(bez profilu)") };
+        names.AddRange(_profiles.Select(p => p.Name));
+
+        _profileBox.ItemsSource = names;
+        _profileBox.SelectedItem = names.FirstOrDefault(n => n == previous)
+                                  ?? names.FirstOrDefault(n => n == Settings.Current.GameProfileId)
+                                  ?? names[0];
+
+        if (_profiles.Count == 0)
+            UiKit.SetStatus(_profileInfo, T.S("Brak profili gier — utwórz Presets/<Nazwa>/profile.json"));
+    }
+
+    /// <summary>
+    /// Where the Presets folder lives. Profiles sit next to it, so both are found by the same
+    /// search that already works for single-file publish (ProcessPath, not BaseDirectory).
+    /// </summary>
+    private static string PresetsRoot() => Presets.Root ?? AppContext.BaseDirectory;
+
+    private void OnProfileSelected()
+    {
+        var name = _profileBox.SelectedItem as string;
+        _activeProfile = _profiles.FirstOrDefault(p => p.Name == name);
+
+        Track(() => Settings.Current.GameProfileId = _activeProfile?.Id ?? "");
+
+        if (_activeProfile is null)
+        {
+            UiKit.SetStatus(_profileInfo, T.S("Brak profilu — używany jest prompt z listy poniżej."));
+            return;
+        }
+
+        var p = _activeProfile;
+        var tests = new List<string>();
+        tests.Add(p.Split.Enabled ? $"dzielenie: tak (>{p.Split.EffectiveSplitOver} znaków, grup max {p.Split.MaxUnits}, znaków max {p.Split.MaxChars})" : "dzielenie: nie");
+        if (p.HasGlossary) tests.Add("słownik");
+        if (p.HasRules) tests.Add("reguły");
+        if (p.BatchSize > 0) tests.Add($"partia {p.BatchSize}");
+
+        UiKit.SetStatus(_profileInfo, $"{p.Name} — {string.Join(", ", tests)}");
+        Logger.Info(global::Translapp.T.Format("Profil gry: {0} ({1})", p.Name, string.Join(", ", tests)));
+
+        // The profile's prompt must win over whatever was selected in the prompt list.
+        if (p.Role.Length > 0)
+        {
+            var matching = PromptCatalog.Load().FirstOrDefault(x => x.Role == p.Role);
+            if (matching is not null) PromptBox.Fill(_promptBox, "game", matching.Id);
         }
     }
 
@@ -551,6 +640,10 @@ public sealed class GameView : UserControl
             Settings.Current.GamePromptId = promptId;
         });
 
+        // The memory is opened before the job: it lives next to the output so it travels with
+        // the translation. A mod update then costs only the changed lines.
+        var memory = _useMemory.IsChecked == true ? TranslationMemory.Open(output) : null;
+
         var options = new GameJobOptions
         {
             Folder = _folderBox.Text!.Trim(),
@@ -563,7 +656,10 @@ public sealed class GameView : UserControl
             SkipNonTranslatable = _skipTrivial.IsChecked == true,
             PromptId = promptId,
             SourceLanguage = LanguageBox.SelectedCode(_srcLangBox),
-            Workers = (int)Math.Clamp(_workers.Value ?? 1, 1, Settings.MaxWorkers)
+            Workers = (int)Math.Clamp(_workers.Value ?? 1, 1, Settings.MaxWorkers),
+            Profile = _activeProfile,
+            Memory = memory,
+            SingleQueue = _queueAll.IsChecked == true
         };
 
         _running = true;
@@ -595,8 +691,15 @@ public sealed class GameView : UserControl
             ShowStats(result);
             _progress.Value = 100;
 
+            if (result.FromMemory > 0)
+                Logger.Info(global::Translapp.T.Format(
+                    "Pamięć tłumaczeń: {0} linii z pamięci, {1} wysłanych do modelu.",
+                    result.FromMemory, result.Translated - result.FromMemory));
+
             if (result.FilesFailed > 0)
                 _setStatus($"Gotowe z problemami: {result.Translated} linii, {result.FilesFailed} plików nieukończonych.", true);
+            else if (result.FromMemory > 0)
+                _setStatus($"Gotowe: {result.Translated} linii ({result.FromMemory} z pamięci) w {result.Duration.TotalMinutes:0.#} min.", ok: true);
             else
                 _setStatus($"Gotowe: {result.Translated} linii w {result.Duration.TotalMinutes:0.#} min.", ok: true);
         }
@@ -611,6 +714,11 @@ public sealed class GameView : UserControl
         }
         finally
         {
+            // Close the memory before anything else: it holds an open file handle on the
+            // output folder, and on Windows the folder cannot be renamed while that handle
+            // is alive.
+            memory?.Close();
+
             _running = false;
             _startButton.IsEnabled = true;
             _cancelButton.IsEnabled = false;
@@ -630,10 +738,75 @@ public sealed class GameView : UserControl
             $"błędy: {r.Failed}",
             $"pominięte: {r.Skipped}"
         };
+        if (r.FromMemory > 0) parts.Add($"z pamięci: {r.FromMemory}");
+        if (r.SplitLines > 0) parts.Add($"dzielone: {r.SplitLines}");
         if (r.Duration.TotalSeconds > 0)
             parts.Add($"czas: {r.Duration.TotalMinutes:0.#} min");
 
         UiKit.SetStatus(_statsText, string.Join("  •  ", parts));
+    }
+
+    // ---------------------------------------------------------------- split preview
+
+    /// <summary>
+    /// Shows what the splitting settings will do — to the settings, not to a line: how many
+    /// lines the current scan has, how many exceed the limit, and how they would be cut into
+    /// units and chunks. Measured on the real files instead of described in prose.
+    /// </summary>
+    private void ShowSplitPreview()
+    {
+        var split = _activeProfile?.Split;
+        if (split is null)
+        {
+            _setStatus("Brak profilu — nie ma ustawień dzielenia do pokazania.", true);
+            return;
+        }
+
+        var lines = _scan?.Files.SelectMany(f => f.Lines).ToList() ?? new List<TextLine>();
+        if (lines.Count == 0)
+        {
+            _setStatus("Najpierw kliknij „Skanuj katalog” — podgląd liczy na prawdziwych plikach.", true);
+            return;
+        }
+
+        var over = split.EffectiveSplitOver;
+        var longLines = lines.Where(l => SentenceSplitter.NeedsSplit(l.Text, over)).ToList();
+        var groups = longLines.Sum(l => SentenceSplitter.GroupSentences(l.Text, split.MaxUnit).Count);
+
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"Dzielenie zdań — {_activeProfile!.Name}");
+        sb.AppendLine();
+        sb.AppendLine($"dzielenie: {(split.Enabled ? "włączone" : "wyłączone")}");
+        sb.AppendLine($"próg: linia dłuższa niż {over} znaków");
+        sb.AppendLine($"grupa: max {split.MaxUnit} znaków");
+        sb.AppendLine($"zapytanie: max {split.MaxChars} znaków, max {split.MaxUnits} grup");
+        sb.AppendLine();
+        sb.AppendLine($"linie w skanie: {lines.Count}");
+        sb.AppendLine($"do podzielenia: {longLines.Count} ({100.0 * longLines.Count / Math.Max(1, lines.Count):0.#}%)");
+        sb.AppendLine($"grup po podziale: {groups}");
+        sb.AppendLine();
+
+        if (longLines.Count > 0)
+        {
+            sb.AppendLine("przykład (pierwsza długa linia):");
+            var first = longLines[0];
+            var cut = SentenceSplitter.GroupSentences(first.Text, split.MaxUnit);
+            sb.AppendLine($"  {first.Key} — {first.Text.Length} znaków → {cut.Count} grup");
+            for (var i = 0; i < Math.Min(3, cut.Count); i++)
+                sb.AppendLine($"    [{i + 1}] {cut[i][..Math.Min(90, cut[i].Length)]}…");
+        }
+
+        Logger.Info(sb.ToString());
+
+        // The same summary goes to the user, without forcing them into the log panel.
+        var tsc = TopLevel.GetTopLevel(this) as Window;
+        if (tsc is null)
+        {
+            _setStatus($"Dzielenie zdań: {longLines.Count} z {lines.Count} linii do podziału, {groups} grup.");
+            return;
+        }
+
+        _setStatus($"Dzielenie zdań: {longLines.Count} z {lines.Count} linii do podziału, {groups} grup.", ok: true);
     }
 
     private void Cancel()

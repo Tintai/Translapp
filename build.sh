@@ -41,6 +41,17 @@ mkdir -p "$OUT"
 rm -f "$OUT/Translapp.exe"
 cp bin/Release/net10.0/win-x64/publish/Translapp.exe "$OUT/Translapp.exe"
 
+# Shipped game profiles only. A folder is shipped when it has a profile.json — that is the
+# program's own data (role, rules, split settings). A user preset (Presets/StarWars) has no
+# profile.json and never goes into a release: that is the user's translation work.
+rm -rf "$OUT/Presets"
+for d in Presets/*/; do
+  [ -f "$d/profile.json" ] || continue
+  mkdir -p "$OUT/Presets/$(basename "$d")"
+  cp -r "$d". "$OUT/Presets/$(basename "$d")/"
+done
+ls -R "$OUT/Presets" 2>/dev/null | head -12
+
 # only the exe goes into the release folder; pdb files stay behind
 ls -lh "$OUT/Translapp.exe"
 md5sum "$OUT/Translapp.exe"

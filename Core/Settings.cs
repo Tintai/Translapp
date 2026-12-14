@@ -213,6 +213,25 @@ public sealed class Settings
     public string GameLanguage { get; set; } = "";
     public string GameSourceLanguage { get; set; } = "";
 
+    /// <summary>
+    /// Selected game profile id (a folder under Profiles/), empty = none. A profile brings its
+    /// own role, rules and line-splitting settings; see <see cref="Game.GameProfile"/>.
+    /// </summary>
+    public string GameProfileId { get; set; } = "";
+
+    /// <summary>
+    /// Put every scanned file into one queue instead of translating only the files selected in
+    /// the list. Off = the selection decides (the old behaviour).
+    /// </summary>
+    public bool GameQueueAll { get; set; } = false;
+
+    /// <summary>
+    /// Use the translation memory: a line already translated in an earlier run is not sent to
+    /// the model again. This is what makes a mod update cheap — ten new lines cost ten
+    /// translations, not twenty thousand.
+    /// </summary>
+    public bool GameUseMemory { get; set; } = true;
+
     // book tab switches
     public bool BookResume { get; set; } = true;
     public bool BookProofread { get; set; }

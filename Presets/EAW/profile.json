@@ -1,0 +1,19 @@
+{
+  "id": "eaw",
+  "name": "Star Wars: Empire at War",
+  "description": "Mods and text packs for Star Wars: Empire at War (Petroglyph). Line format KLUCZ,TEKST, UTF-8 with BOM, one line per unit; long planetary history entries need sentence splitting.",
+  "filePatterns": ["*_text.txt", "*text.txt", "*.txt"],
+  "encodingNote": "UTF-8 with BOM, CRLF line endings",
+  "role": "Jesteś profesjonalnym tłumaczem gier wideo specjalizującym się w tłumaczeniu modów do Star Wars: Empire at War.",
+  "rules": "TŁUMACZENIE KONTEKSTOWE: teksty dotyczą świata Star Wars — używaj oficjalnej terminologii z polskich wersji.\nZACHOWAJ FORMATOWANIE: nie zmieniaj KLUCZY (przed pierwszym przecinkiem), tłumacz tylko tekst po przecinku.\nTŁUMACZENIE DIALOGÓW I MISJI: zachowaj dramatyczny styl opisów misji i dialogów, utrzymaj napięcie.\nZACHOWAJ KOLEJNOŚĆ: zwróć linie w tej samej kolejności, w jakiej je dostałeś.\nNIEPEWNOŚĆ: jeśli nie jesteś co najmniej 90% pewny tłumaczenia, dopisz na końcu linii [UNSURE].\nPOPRAWKI TERMINOLOGICZNE: \"CIS\" → \"KNS\" (Konfederacja Niezależnych Systemów); \"Concussion\" → \"Wstrząsowy\" (NIGDY \"Konkuzyjny\"); \"Heavy\" o broni i jednostkach → \"Ciężka\" (forma żeńska); \"Light\" → \"Lekka\"; \"Medium\" → \"Średnia\"; \"Assault\" o jednostkach → \"Szturmowa\"; \"Advanced\" → \"Zaawansowana\".\nNazwy planet i postaci pozostaw w oryginale.",
+  "split": {
+    "enabled": true,
+    "maxUnit": 1500,
+    "maxChars": 4200,
+    "maxUnits": 16,
+    "splitOver": 1500
+  },
+  "batchSize": 10,
+  "keepEmptyComma": true,
+  "notes": "Texts come from MasterTextFile_ENGLISH.txt and mod files (FotR, RevRev, Coresaga, TR). Average line 49 chars; the longest planetary history entries reach 1811 chars, which is why splitting is on by default."
+}
