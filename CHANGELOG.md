@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.21.4
+
+Game tab layout fix.
+
+### Fixed
+
+- **The workers field in the game tab stretched across the whole row and painted over the
+  prompt combo.** The field sat in an `Auto` grid column together with its hint: a wrapping
+  `TextBlock` in an `Auto` column is measured at infinite width, so the hint took one very
+  long line and dragged the column with it — the spinner then expanded to that width. It now
+  has a fixed 132 px width and left alignment, exactly like the book tab, and the hint moved
+  below the row where it wraps against the real window width. The book tab was unaffected
+  because its hint lives in a `*` column.
+
 ## 1.21.3
 
 Neutralised test data.

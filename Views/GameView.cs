@@ -24,10 +24,14 @@ public sealed class GameView : UserControl
     private readonly TextBox _outputBox = UiKit.Text("");
     private readonly ComboBox _langBox = new() { MinWidth = 150 };
     private readonly ComboBox _srcLangBox = new() { MinWidth = 190 };
+    // Fixed width and left alignment, exactly like the book tab. With MinWidth alone the
+    // spinner stretches to the whole grid column, and that column is Auto — sized by a long
+    // wrapping hint, which in an Auto column measures as one very wide line. The result was
+    // a worker field running across the tab and painting over the prompt combo beside it.
     private readonly NumericUpDown _workers = new()
     {
-        Minimum = 1, Maximum = Settings.MaxWorkers, Increment = 1, Value = 1, MinWidth = 132,
-        FormatString = "0"
+        Minimum = 1, Maximum = Settings.MaxWorkers, Increment = 1, Value = 1, Width = 132,
+        FormatString = "0", HorizontalAlignment = HorizontalAlignment.Left
     };
     private readonly ComboBox _promptBox = new() { MinWidth = 240 };
     private readonly CheckBox _subfolders = UiKit.Check("Podfoldery");
@@ -171,20 +175,29 @@ public sealed class GameView : UserControl
         Grid.SetColumn(promptField, 2);
         optionRow.Children.Add(promptField);
 
-        // Above ~10 the limit is the provider's, not the machine's: one API key at 50 workers
-        // produces a queue of 429s. Said in the hint so the raised maximum is not a trap.
-        var workersField = UiKit.Field("Pracownicy (1–50)", _workers,
-            "ile plików równolegle (maks. 50). Powyżej ~10 działa sensownie tylko przy wielu " +
-            "kluczach — limit zapytań liczy się na klucz.");
+        // No hint inside this field on purpose. The workers column is Auto, and a wrapping
+        // TextBlock in an Auto column is measured at infinite width — it takes one very long
+        // line and drags the whole column with it, which pushed the spinner across the tab and
+        // painted it over the prompt combo. The hint goes below the row instead, where it can
+        // wrap against the actual window width.
+        var workersField = UiKit.Field("Pracownicy (1–50)", _workers);
         workersField.Margin = new Thickness(18, 0, 0, 0);
         Grid.SetColumn(workersField, 3);
         optionRow.ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*,Auto");
         optionRow.Children.Add(workersField);
 
+        // Above ~10 the limit is the provider's, not the machine's: one API key at 50 workers
+        // produces a queue of 429s. Said here so the raised maximum is not a trap.
+        var workersHint = UiKit.Dim(
+            "ile plików równolegle (maks. 50). Powyżej ~10 działa sensownie tylko przy wielu " +
+            "kluczach — limit zapytań liczy się na klucz.", 11);
+        workersHint.Margin = new Thickness(0, 2, 0, 0);
+
         var optionsCard = UiKit.Card(UiKit.Column(10,
             UiKit.Field("Katalog źródłowy (mod / gra)", sourceRow),
             UiKit.Field("Katalog wyjściowy", outputRow),
             optionRow,
+            workersHint,
             switches
         ));
 
