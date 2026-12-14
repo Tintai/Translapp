@@ -1,0 +1,10 @@
+# Normalizacja końców linii: w repo LF, na Windows LF (Avalonia/.NET nie wymaga CRLF)
+* text=auto eol=lf
+
+# Pliki binarne — bez konwersji
+*.png binary
+*.ico binary
+*.zip binary
+*.exe binary
+*.dll binary
+*.tar.gz binary

@@ -1,0 +1,617 @@
+using System.Text;
+using Translapp.Core;
+using Translapp.Core.Books;
+using Translapp.Core.Game;
+
+namespace Translapp;
+
+/// <summary>
+/// Headless self-check of the parts that do not need a window: settings folders, the
+/// game-line parser, the glossary post-processing and a full EPUB read → translate →
+/// write round trip on a book generated in the temp folder.
+///
+/// Purpose: prove the PUBLISHED exe works on the user's machine. A window that fails to
+/// appear can be a graphics driver problem; a self-check that fails means the build is
+/// broken. Run:  Translapp.exe --selftest [report.txt]
+/// </summary>
+internal static class SelfTest
+{
+    private static readonly StringBuilder Report = new();
+    private static int _failures;
+
+    public static bool Run(string reportPath)
+    {
+        try
+        {
+            Line($"Translapp {AppInfo.Version} — autotest");
+            Line($"Data: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Line($"System: {Environment.OSVersion} / 64-bit: {Environment.Is64BitProcess}");
+            Line($"Folder danych: {AppInfo.DataDir}");
+            Line("");
+
+            TestFolders();
+            TestParser();
+            TestGlossary();
+            TestScriptRepair();
+            TestDehyphenation();
+            TestCopyCompose();
+            TestEta();
+            TestWorkerLimit();
+            TestEpub();
+
+            Line("");
+            Line(_failures == 0 ? "WYNIK: OK" : $"WYNIK: {_failures} BŁĘDÓW");
+            File.WriteAllText(reportPath, Report.ToString(), new UTF8Encoding(false));
+            return _failures == 0;
+        }
+        catch (Exception ex)
+        {
+            Line("WYJĄTEK: " + ex);
+            try { File.WriteAllText(reportPath, Report.ToString(), new UTF8Encoding(false)); } catch { }
+            return false;
+        }
+    }
+
+    private static void Line(string text) => Report.AppendLine(text);
+
+    private static void Check(bool condition, string what)
+    {
+        Line((condition ? "  OK   " : "  BŁĄD ") + what);
+        if (!condition) _failures++;
+    }
+
+    private static void TestFolders()
+    {
+        Line("1. Foldery i zapis ustawień");
+        try
+        {
+            AppInfo.EnsureDirs();
+            Check(Directory.Exists(AppInfo.DataDir), "folder danych istnieje");
+
+            var probe = Path.Combine(AppInfo.DataDir, "selftest-probe.txt");
+            AppInfo.WriteAtomic(probe, "test");
+            Check(File.ReadAllText(probe) == "test", "zapis atomowy działa");
+            File.Delete(probe);
+
+            var settings = new Settings();
+            settings.Save();
+            Check(File.Exists(AppInfo.SettingsPath), "settings.json zapisany");
+        }
+        catch (Exception ex)
+        {
+            Check(false, "foldery: " + ex.Message);
+        }
+        Line("");
+    }
+
+    private static void TestParser()
+    {
+        Line("2. Parser linii gry");
+        var path = Path.Combine(Path.GetTempPath(), "translapp-selftest-mod.txt");
+        File.WriteAllText(path,
+            "KEY_A,First sample line with plain text\n" +
+            "KEY_B,Text with, inner commas.\n" +
+            "KEY_C,\n" +
+            "KEY_D,12345\n", new UTF8Encoding(false));
+
+        var file = GameFile.Load(path);
+        Check(file.Count == 4, $"4 linie (jest {file.Count})");
+        Check(file.Lines[0].Key == "KEY_A", "klucz odczytany");
+        Check(file.Lines[1].Text == "Text with, inner commas.", "przecinki w tekście");
+        Check(file.Lines[2].IsEmpty, "pusta linia rozpoznana");
+        Check(!GameTranslator.NeedsTranslation("12345", new List<string>()), "same cyfry bez tłumaczenia");
+
+        File.Delete(path);
+        Line("");
+    }
+
+    private static void TestGlossary()
+    {
+        Line("3. Słownik i reguły (CSV)");
+
+        var g = new Glossary();
+        // Dwa różne terminy o różnej długości — kolejnosc dopasowania jest wtedy jednoznaczna
+        // (PostProcess sortuje wpisy malejąco po długości źródła).
+        g.Entries.Add(new GlossaryEntry { Source = "AAA", Target = "BBB" });
+        g.Entries.Add(new GlossaryEntry { Source = "widget", Target = "gadżet", CaseSensitive = true });
+        g.Rules.Add(new RepairRule { Pattern = @"\bteh\b", Replacement = "the", IsRegex = true, Enabled = true });
+
+        var result = g.PostProcess("teh AAA widget");
+        Check(result.Contains("the"), "reguła poprawki zadziałała");
+        Check(result.Contains("BBB"), "słownik zadziałał");
+        // "widgets" nie może zostać podmienione — granice słów.
+        Check(g.PostProcess("the widget. widgets.") == "the gadżet. widgets.", "granice słów");
+        // CaseSensitive=true: "Widget" NIE może zostać podmienione na "gadżet".
+        Check(g.PostProcess("a widget here.") == "a gadżet here.", "wielkość liter: dopasowanie ścisłe");
+        Check(g.PostProcess("a Widget here.") == "a Widget here.", "wielkość liter: inne nie ruszone");
+
+        // CSV round trip must return the same content, including a value with a comma.
+        var dir = AppInfo.DataDir;
+        Directory.CreateDirectory(dir);
+        var probeGlossary = Path.Combine(dir, "selftest-glossary.csv");
+        var probeRules = Path.Combine(dir, "selftest-rules.csv");
+
+        Csv.WriteFile(probeGlossary, new List<IEnumerable<string>>
+        {
+            new[] { "zrodlo", "tlumaczenie", "uwaga", "wielkosc_liter" },
+            new[] { "sample term", "termin", "note, with comma", "nie" },
+            new[] { "widget", "gadżet", "", "tak" }
+        });
+
+        var parsed = Csv.ParseFile(probeGlossary);
+        Check(parsed.Count == 3, $"CSV: 3 wiersze (jest {parsed.Count})");
+        Check(parsed[1][2] == "note, with comma", "przecinek w polu CSV");
+
+        Csv.WriteFile(probeRules, new List<IEnumerable<string>>
+        {
+            new[] { "wzorzec", "zamien", "uwaga", "regex", "aktywna" },
+            new[] { "a,b", "c", "test", "nie", "tak" }
+        });
+        var rules = Csv.ParseFile(probeRules);
+        Check(rules[1][0] == "a,b", "przecinek w polu wzorca");
+
+        File.Delete(probeGlossary);
+        File.Delete(probeRules);
+
+        // prompts.csv must exist and contain at least the game and book fallbacks.
+        var prompts = PromptCatalog.Load();
+        Check(prompts.Count >= 2, $"prompty: {prompts.Count}");
+        Check(prompts.Any(p => p.AppliesTo("game")), "prompt dla trybu gry");
+        Check(prompts.Any(p => p.AppliesTo("book")), "prompt dla trybu książki");
+
+        Line("");
+    }
+
+    /// <summary>
+    /// Regression guard for the private-use-area repair. These strings use the PUA layout
+    /// a PDF->EPUB converter produces and used to be shown as boxes in the preview.
+    /// </summary>
+    private static void TestScriptRepair()
+    {
+        Line("4. Naprawa znaków z private-use area (PDF→EPUB)");
+
+        var author = "\uF76A\uF761\uF76E \uF76B\uF76F\uF777\uF761\uF68E\uF773\uF76B\uF769";
+        Check(ScriptRepair.Fix(author) == "JAN KOWAŃSKI", $"autor: {ScriptRepair.Fix(author)}");
+
+        var title = "\uF76B\uF772\uF76F\uF76E\uF769\uF76B\uF761";
+        Check(ScriptRepair.Fix(title) == "KRONIKA", $"tytuł: {ScriptRepair.Fix(title)}");
+
+        var digits = "\uF645\uF643\uF643\uF645";
+        Check(ScriptRepair.Fix(digits) == "2002", $"cyfry: {ScriptRepair.Fix(digits)}");
+
+        var chapter = "R\uF76F\uF77A\uF764\uF77A\uF769\uF761\uF6F9 \uF644";
+        Check(ScriptRepair.Fix(chapter) == "ROZDZIAŁ 1", $"rozdział: {ScriptRepair.Fix(chapter)}");
+
+        // Ordinary Polish text must pass through untouched — a repair that mangles correct
+        // text would be worse than the boxes it fixes.
+        const string plain = "Książę Dalmar, żółć, źdźbło — już.";
+        Check(ScriptRepair.Fix(plain) == plain, "polski tekst bez zmian");
+        Check(!ScriptRepair.ContainsPrivateUse(plain), "brak PUA w polskim tekście");
+
+        Line("");
+    }
+
+    /// <summary>
+    /// Regression guard for words cut across two paragraphs. A PDF->EPUB converter emits one
+    /// paragraph per printed line, so "…bei seiner Forsch-" and "ung gearbeitet…" used to
+    /// reach the model as two unrelated segments and came back as "…Forsch-" / "ung…".
+    /// The exact pair below is from the user's book, so this test fails if the merge regresses.
+    /// </summary>
+    private static void TestDehyphenation()
+    {
+        Line("5. Scalanie słów łamanych myślnikiem (PDF→EPUB)");
+
+        var src = Path.Combine(Path.GetTempPath(), "translapp-hyphen.epub");
+        var dst = Path.Combine(Path.GetTempPath(), "translapp-hyphen-out.epub");
+        foreach (var p in new[] { src, dst })
+            if (File.Exists(p)) File.Delete(p);
+
+        try
+        {
+            BuildHyphenEpub(src);
+
+            using (var book = EpubBook.Open(src))
+            {
+                // 8 source paragraphs: 2 hyphen pairs (-> 4 blocks) + 2 that must NOT be joined.
+                var templates = book.Blocks.Select(b => b.Template).ToList();
+
+                var joined = templates.FirstOrDefault(t => t.Contains("Forschung"));
+                Check(joined is not null, "para Forsch-/ung scalona w jedno slowo");
+                Check(!templates.Any(t => t.TrimEnd().EndsWith("Forsch-", StringComparison.Ordinal)),
+                    "zaden akapit nie konczy sie na Forsch-");
+                Check(!templates.Any(t => t.TrimStart().StartsWith("ung", StringComparison.Ordinal)),
+                    "zaden akapit nie zaczyna sie od ung");
+
+                // The pair holding inline markup must keep one well-formed tag pair.
+                var withTags = templates.FirstOrDefault(t => t.Contains("Forschung") && t.Contains('⟦'));
+                if (withTags is not null)
+                {
+                    var opens = BookBlock.MarkerPattern.Matches(withTags).Count(m => !m.Value.Contains('/'));
+                    var closes = BookBlock.MarkerPattern.Matches(withTags).Count(m => m.Value.Contains('/'));
+                    Check(opens == closes, $"znaczniki domknięte po scaleniu ({opens}/{closes})");
+
+                    // The italics covered "Forsch-" and must now cover the whole word
+                    // "Forschung" — and stop there, not run on through the rest of the paragraph.
+                    var m = System.Text.RegularExpressions.Regex.Match(withTags, @"⟦\d+⟧([^⟦]*)⟦/\d+⟧");
+                    var emphasised = m.Success ? m.Groups[1].Value.Trim() : "";
+                    Check(emphasised == "Forschung",
+                        $"kursywa obejmuje cale slowo, nie reszte akapitu (jest: '{emphasised}')");
+                }
+
+                // Guard the two cases that must survive untouched.
+                Check(templates.Any(t => t.TrimEnd().EndsWith("Nord-", StringComparison.Ordinal)),
+                    "Nord- + Sud NIE scalone (wielka litera = zlozenie)");
+                Check(templates.Any(t => t.Contains("myslnik -")),
+                    "pauza po spacji NIE scalona");
+
+                // Translation must land in one element and leave no empty paragraph behind.
+                foreach (var b in book.Blocks)
+                    b.Translated = "DE " + b.Template;
+
+                var applied = 0;
+                foreach (var doc in book.Documents)
+                    for (var i = 0; i < doc.Blocks.Count; i++)
+                        if (doc.ApplyBlock(i, doc.Blocks[i].Translated)) applied++;
+
+                Check(applied == book.Blocks.Count, $"zastosowano {applied}/{book.Blocks.Count}");
+
+                book.SaveAs(dst, "de", markTitle: false);
+            }
+
+            using (var zip = System.IO.Compression.ZipFile.OpenRead(dst))
+            {
+                var entry = zip.GetEntry("ch.xhtml");
+                if (entry is null)
+                {
+                    Check(false, "rozdział w archiwum");
+                }
+                else
+                {
+                    using var stream = entry.Open();
+                    using var reader = new StreamReader(stream);
+                    var html = reader.ReadToEnd();
+
+                    Check(html.Contains("Forschung"), "scalone slowo w wyniku");
+                    Check(!html.Contains("Forsch-</"), "zaden element nie konczy sie na Forsch-");
+                    // Only the completed word may sit inside <em>; the rest stays plain.
+                    var em = System.Text.RegularExpressions.Regex.Match(html, @"<em>(.*?)</em>",
+                        System.Text.RegularExpressions.RegexOptions.Singleline);
+                    Check(em.Success && em.Groups[1].Value.Trim() == "Forschung",
+                        $"w wynikowym XHTML kursywa to tylko 'Forschung' (jest: '{em.Groups[1].Value}')");
+                    // No empty element may be left where the absorbed paragraph used to be.
+                    Check(!html.Contains("<p></p>") && !html.Contains("<p />") && !html.Contains("<p/>"),
+                        "brak pustych akapitów po scaleniu");
+                }
+            }
+
+            // 8 source paragraphs, 2 hyphen pairs merged -> 6 remain.
+            using (var check = EpubBook.Open(dst))
+            {
+                Check(check.Blocks.Count == 6, $"wynik ma 6 akapitow (jest {check.Blocks.Count})");
+            }
+        }
+        catch (Exception ex)
+        {
+            Check(false, "dehyphenacja: " + ex.Message);
+        }
+        finally
+        {
+            foreach (var p in new[] { src, dst })
+                try { if (File.Exists(p)) File.Delete(p); } catch { }
+        }
+
+        Line("");
+    }
+
+    /// <summary>
+    /// Six paragraphs: the real German pair (with inline italics on the cut word), a second
+    /// pair without markup, a German compound that must stay split, and a dash that must stay
+    /// split. Pretty-printed indentation is included on purpose — the merge has to cope with
+    /// the whitespace XDocument leaves around closed tags.
+    /// </summary>
+    private static void BuildHyphenEpub(string path)
+    {
+        using var zip = System.IO.Compression.ZipFile.Open(path,
+            System.IO.Compression.ZipArchiveMode.Create);
+
+        void Add(string name, string content)
+        {
+            var e = zip.CreateEntry(name);
+            using var w = new StreamWriter(e.Open(), new UTF8Encoding(false));
+            w.Write(content);
+        }
+
+        var mime = zip.CreateEntry("mimetype", System.IO.Compression.CompressionLevel.NoCompression);
+        using (var w = new StreamWriter(mime.Open(), new UTF8Encoding(false)))
+            w.Write("application/epub+zip");
+
+        Add("META-INF/container.xml",
+            "<?xml version=\"1.0\"?><container version=\"1.0\" " +
+            "xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles>" +
+            "<rootfile full-path=\"content.opf\" media-type=\"application/oebps-package+xml\"/>" +
+            "</rootfiles></container>");
+
+        Add("content.opf",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+            "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"id\">" +
+            "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">" +
+            "<dc:identifier id=\"id\">urn:uuid:hyphen</dc:identifier>" +
+            "<dc:title>Hyphen</dc:title><dc:language>de</dc:language></metadata>" +
+            "<manifest><item id=\"ch\" href=\"ch.xhtml\" media-type=\"application/xhtml+xml\"/>" +
+            "</manifest><spine><itemref idref=\"ch\"/></spine></package>");
+
+        Add("ch.xhtml",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head><body>\n" +
+            "<p>Im Winter hatte er bei seiner <em>Forsch-</em></p>\n" +
+            "<p>ung gearbeitet, Bäcker im Dorf, dann wurde er geholt.</p>\n" +
+            "<p>Und die alte Geschich-</p>\n" +
+            "<p>te endet hier.</p>\n" +
+            "<p>Die Nord-</p>\n" +
+            "<p>Süd-Achse war lang.</p>\n" +
+            "<p>Ein Satz mit myslnik -</p>\n" +
+            "<p>und danach noch etwas.</p>\n" +
+            "</body></html>");
+    }
+
+    /// <summary>
+    /// The paragraph window shows a shortened line but must copy the whole text. 1.20 kept the
+    /// display value in the row, so a copied paragraph was silently cut at 400 characters.
+    /// </summary>
+    private static void TestCopyCompose()
+    {
+        Line("6. Kopiowanie akapitu razem z tłumaczeniem");
+
+        var longSource = new string('a', 900) + " KONIEC";
+        var longResult = new string('b', 900) + " ENDE";
+
+        var row = new Views.LinePreviewRow
+        {
+            Number = 12,
+            Key = "ch.xhtml",
+            Source = longSource,
+            Result = longResult,
+            State = "OK",
+            HasTranslation = true
+        };
+
+        var both = row.CopyText(Views.LinePreviewRow.CopyMode.Both);
+        Check(both.Contains("KONIEC"), "oryginał nieobcięty w schowku");
+        Check(both.Contains("ENDE"), "tłumaczenie nieobcięte w schowku");
+        Check(both == longSource + Environment.NewLine + longResult,
+            "akapit + tłumaczenie w dwóch liniach");
+
+        // The table still shortens what it draws — that is the whole point of the split.
+        Check(row.DisplaySource.Length < longSource.Length, "widok nadal skraca długą linię");
+        Check(row.DisplaySource.EndsWith("…", StringComparison.Ordinal), "skrócenie oznaczona wielokropkiem");
+
+        // A paragraph without a translation must not paste a dangling blank line.
+        var onlySource = new Views.LinePreviewRow { Source = "Nur Quelle", Result = "" };
+        Check(onlySource.CopyText(Views.LinePreviewRow.CopyMode.Both) == "Nur Quelle",
+            "brak tłumaczenia = tylko oryginał, bez pustej linii");
+
+        // And an empty paragraph must produce an empty string, not whitespace.
+        var empty = new Views.LinePreviewRow { Source = "", Result = "" };
+        Check(empty.CopyText(Views.LinePreviewRow.CopyMode.Both).Length == 0, "pusty akapit = pusty tekst");
+
+        Check(row.CopyText(Views.LinePreviewRow.CopyMode.Source) == longSource, "tryb: tylko oryginał");
+        Check(row.CopyText(Views.LinePreviewRow.CopyMode.Translation) == longResult, "tryb: tylko tłumaczenie");
+
+        Line("");
+    }
+
+    /// <summary>
+    /// The estimate is the one number a user plans around, so it must never lie in the
+    /// optimistic direction. Each case below is a way a naive calculation goes wrong.
+    /// </summary>
+    private static void TestEta()
+    {
+        Line("7. Szacowanie czasu do końca");
+
+        // 100 paragraphs done in 1000 s of this session -> 10 s each; 900 left -> 9000 s.
+        var steady = new LiveJobStats
+        {
+            Done = 100, Total = 1000, Baseline = 0,
+            Elapsed = TimeSpan.FromSeconds(1000), Running = true
+        };
+        Check(steady.Eta is { } e1 && Math.Abs(e1.TotalSeconds - 9000) < 1,
+            $"rowne tempo: 9000 s (jest {steady.Eta?.TotalSeconds:0})");
+        Check(Math.Abs(steady.RatePerMinute - 6) < 0.01, $"6 akapitow/min (jest {steady.RatePerMinute:0.##})");
+
+        // Resumed job: 800 of the 900 done before this session started. Counting them would
+        // claim 90x the real rate and promise seconds instead of minutes.
+        var resumed = new LiveJobStats
+        {
+            Done = 900, Total = 1000, Baseline = 800,
+            Elapsed = TimeSpan.FromSeconds(1000), Running = true
+        };
+        Check(resumed.ThisSession == 100, $"liczy tylko te sesje: 100 (jest {resumed.ThisSession})");
+        Check(resumed.Eta is { } e2 && Math.Abs(e2.TotalSeconds - 1000) < 1,
+            $"wznowienie: 1000 s, nie 100 (jest {resumed.Eta?.TotalSeconds:0})");
+
+        // Too few paragraphs to know anything: no number at all rather than a wild guess.
+        var early = new LiveJobStats
+        {
+            Done = 2, Total = 5000, Baseline = 0,
+            Elapsed = TimeSpan.FromSeconds(3), Running = true
+        };
+        Check(early.Eta is null, "2 akapity = brak szacunku (za mala probka)");
+        Check(Math.Abs(early.RatePerMinute) < 0.001, "brak tempa przy malej probce");
+
+        // Finished job: no countdown may keep ticking.
+        var finished = new LiveJobStats
+        {
+            Done = 1000, Total = 1000, Baseline = 0,
+            Elapsed = TimeSpan.FromSeconds(500), Running = false
+        };
+        Check(finished.Eta is null, "zakonczone = brak szacunku");
+
+        // Nothing left, but the job is still winding down (final EPUB write).
+        var allDone = new LiveJobStats
+        {
+            Done = 1000, Total = 1000, Baseline = 0,
+            Elapsed = TimeSpan.FromSeconds(500), Running = true
+        };
+        Check(allDone.Eta is null, "wszystko gotowe = brak szacunku");
+
+        // A clock that has not moved yet must not divide by zero.
+        var instant = new LiveJobStats
+        {
+            Done = 10, Total = 1000, Baseline = 0,
+            Elapsed = TimeSpan.Zero, Running = true
+        };
+        Check(instant.Eta is null, "zerowy czas = brak szacunku, nie dzielenie przez zero");
+
+        Line("");
+    }
+
+    /// <summary>
+    /// The worker limit is not one number in one place: it is the spinner maximum, the clamp
+    /// that restores settings, the clamp that saves them, and the clamp inside both
+    /// translators. A value higher than the UI allowed used to be quietly cut to 10 by the
+    /// settings loader — so the setting appeared to reset itself after a restart. This checks
+    /// the value survives every layer that touches it.
+    /// </summary>
+    private static void TestWorkerLimit()
+    {
+        Line("8. Limit pracowników (1–50)");
+
+        Check(Settings.MaxWorkers == 50, $"stala limitu = 50 (jest {Settings.MaxWorkers})");
+
+        // Every field the user can reach must offer the same range; two different maxima is
+        // exactly how the old 10 drifted away from the translators.
+        var fresh = new Settings();
+        Check(Settings.ClampWorkers(fresh.Workers, 1) is >= 1 and <= Settings.MaxWorkers,
+            "domyslna wartosc miesci sie w zakresie");
+
+        // The rule that decides whether a typed value survives a restart. 50 used to come back
+        // as 10, which looked like the setting resetting itself.
+        Check(Settings.ClampWorkers(50, 1) == 50, $"50 przechodzi walidacje (jest {Settings.ClampWorkers(50, 1)})");
+        Check(Settings.ClampWorkers(10, 1) == 10, "10 nadal przechodzi");
+        Check(Settings.ClampWorkers(49, 1) == 49, "49 przechodzi");
+
+        // Above the limit it must still cap: a hand-edited JSON cannot ask for 10000 requests.
+        Check(Settings.ClampWorkers(10000, 1) == Settings.MaxWorkers,
+            $"10000 obciete do limitu (jest {Settings.ClampWorkers(10000, 1)})");
+        Check(Settings.ClampWorkers(51, 1) == 50, "51 obciete do 50");
+
+        // A mode without its own setting inherits the shared one; a job never runs with none.
+        Check(Settings.ClampWorkers(0, 7) == 7, $"zero dziedziczy wspolne (jest {Settings.ClampWorkers(0, 7)})");
+        Check(Settings.ClampWorkers(-5, 0) == 1, "wartosc ujemna bez wzgledu = 1");
+        Check(Settings.ClampWorkers(0, 0) == 1, "zero bez wzgledu = 1");
+
+        Line("");
+    }
+
+    private static void TestEpub()
+    {
+        Line("9. EPUB: odczyt, tłumaczenie znaczników, zapis");
+
+        var src = Path.Combine(Path.GetTempPath(), "translapp-selftest.epub");
+        var dst = Path.Combine(Path.GetTempPath(), "translapp-selftest-out.epub");
+        if (File.Exists(dst)) File.Delete(dst);
+
+        try
+        {
+            BuildEpub(src);
+
+            using (var book = EpubBook.Open(src))
+            {
+                Check(book.Documents.Count == 1, $"1 dokument (jest {book.Documents.Count})");
+                Check(book.Blocks.Count == 3, $"3 akapity (jest {book.Blocks.Count})");
+                Check(book.Title == "Autotest", "tytuł odczytany");
+
+                var withInline = book.Blocks.FirstOrDefault(b => b.Template.Contains('⟦'));
+                Check(withInline is not null, "znaczniki formatowania obecne");
+
+                foreach (var b in book.Blocks) b.Translated = "PL " + b.Template;
+
+                var applied = 0;
+                foreach (var doc in book.Documents)
+                    for (var i = 0; i < doc.Blocks.Count; i++)
+                        if (doc.ApplyBlock(i, doc.Blocks[i].Translated)) applied++;
+
+                Check(applied == book.Blocks.Count, $"zastosowano {applied}/{book.Blocks.Count}");
+
+                book.SaveAs(dst, "pl", markTitle: true);
+            }
+
+            using (var zip = System.IO.Compression.ZipFile.OpenRead(dst))
+            {
+                Check(zip.Entries[0].FullName == "mimetype", "mimetype pierwszy");
+                Check(zip.Entries[0].CompressedLength == zip.Entries[0].Length, "mimetype bez kompresji");
+
+                var entry = zip.GetEntry("ch.xhtml");
+                if (entry is null)
+                {
+                    Check(false, "rozdział w archiwum");
+                }
+                else
+                {
+                    using var stream = entry.Open();
+                    using var reader = new StreamReader(stream);
+                    var html = reader.ReadToEnd();
+
+                    Check(html.Contains("<em>"), "kursywa zachowana");
+                    Check(!html.Contains('⟦'), "brak znaczników w wyniku");
+                    Check(html.Contains("encoding=\"utf-8\""), "deklaracja UTF-8");
+                }
+            }
+
+            using (var check = EpubBook.Open(dst))
+                Check(check.Blocks.Count == 3, "wynik otwiera się ponownie");
+        }
+        catch (Exception ex)
+        {
+            Check(false, "EPUB: " + ex.Message);
+        }
+        finally
+        {
+            try { if (File.Exists(src)) File.Delete(src); } catch { }
+            try { if (File.Exists(dst)) File.Delete(dst); } catch { }
+        }
+
+        Line("");
+    }
+
+    /// <summary>Creates a minimal but valid EPUB 3 with one inline-formatted paragraph.</summary>
+    private static void BuildEpub(string path)
+    {
+        using var zip = System.IO.Compression.ZipFile.Open(path,
+            System.IO.Compression.ZipArchiveMode.Create);
+
+        void Add(string name, string content)
+        {
+            var e = zip.CreateEntry(name);
+            using var w = new StreamWriter(e.Open(), new UTF8Encoding(false));
+            w.Write(content);
+        }
+
+        var mime = zip.CreateEntry("mimetype", System.IO.Compression.CompressionLevel.NoCompression);
+        using (var w = new StreamWriter(mime.Open(), new UTF8Encoding(false)))
+            w.Write("application/epub+zip");
+
+        Add("META-INF/container.xml",
+            "<?xml version=\"1.0\"?><container version=\"1.0\" " +
+            "xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles>" +
+            "<rootfile full-path=\"content.opf\" media-type=\"application/oebps-package+xml\"/>" +
+            "</rootfiles></container>");
+
+        Add("content.opf",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+            "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"id\">" +
+            "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">" +
+            "<dc:identifier id=\"id\">urn:uuid:selftest</dc:identifier>" +
+            "<dc:title>Autotest</dc:title><dc:language>en</dc:language></metadata>" +
+            "<manifest><item id=\"ch\" href=\"ch.xhtml\" media-type=\"application/xhtml+xml\"/>" +
+            "</manifest><spine><itemref idref=\"ch\"/></spine></package>");
+
+        Add("ch.xhtml",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head><body>" +
+            "<h1>Chapter</h1>" +
+            "<p>A <em>dark</em> night.</p>" +
+            "<p>Plain paragraph.</p>" +
+            "</body></html>");
+    }
+}

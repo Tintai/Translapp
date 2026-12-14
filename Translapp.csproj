@@ -1,0 +1,76 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+
+    <AssemblyName>Translapp</AssemblyName>
+    <RootNamespace>Translapp</RootNamespace>
+    <ApplicationIcon>Assets\appicon.ico</ApplicationIcon>
+
+    <!-- Version metadata lives in AppInfo.Version; build.sh passes it as -p:Version=... -->
+    <Version>1.21.3</Version>
+    <FileVersion>1.21.3.0</FileVersion>
+    <Product>Translapp</Product>
+    <Company>Aether</Company>
+    <Copyright>Aether</Copyright>
+
+    <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <!-- single-file publish: everything inside Translapp.exe, native libs included -->
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- Avalonia resolves XAML by reflection; trimming would break it -->
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.23" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- the icon set is embedded, so a single-file publish still finds it -->
+    <AvaloniaResource Include="Assets\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Release artefacts and archives must never be compiled: an unzipped older copy
+         inside publish/ would otherwise produce hundreds of duplicate-type errors. -->
+    <Compile Remove="publish\**\*.cs" />
+    <Compile Remove="bin\**\*.cs" />
+    <Compile Remove="obj\**\*.cs" />
+    <Compile Remove="backup\**\*.cs" />
+    <None Remove="publish\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Preset vocabularies (CSV) must reach the publish folder, which is a plain file
+         copy: they are data the user edits, not embedded resources. LocatePresets() looks
+         for a Presets folder next to the exe. -->
+    <None Include="Presets\**\*.csv" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Presets\**\*.csv" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!--
+    Avalonia.Themes.Fluent copies its Lato fallback fonts next to the exe (12 MB of TTFs).
+    The UI uses Inter (embedded) so the loose folder is a duplicate; dropping it keeps the
+    release at a single file.
+  -->
+  <Target Name="DropLatoFontFromPublish" AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+        Condition="'%(ResolvedFileToPublish.RelativePath)' != '' AND $([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').Contains('LatoFont'))" />
+    </ItemGroup>
+  </Target>
+
+</Project>

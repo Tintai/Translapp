@@ -1,0 +1,23 @@
+# Build artefacts
+bin/
+obj/
+*.user
+*.suo
+.vs/
+
+# Release archives — large binaries, kept outside the repository
+publish/
+backup/
+
+# Local runtime data
+*.log
+crash.log
+last-request.txt
+out.log
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# User presets — translation data, never committed
+Presets/
