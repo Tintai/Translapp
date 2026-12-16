@@ -13,8 +13,8 @@
     <ApplicationIcon>Assets\appicon.ico</ApplicationIcon>
 
     <!-- Version metadata lives in AppInfo.Version; build.sh passes it as -p:Version=... -->
-    <Version>1.22.0</Version>
-    <FileVersion>1.22.0.0</FileVersion>
+    <Version>1.22.1</Version>
+    <FileVersion>1.22.1.0</FileVersion>
     <Product>Translapp</Product>
     <Company>Aether</Company>
     <Copyright>Aether</Copyright>

@@ -97,6 +97,16 @@ public sealed class GameTranslator
         _glossary = glossary;
     }
 
+    /// <summary>
+    /// Files of the job currently running, so a preview window can show progress live.
+    /// Set before any worker starts and never cleared: after a job ends (or is cancelled) the
+    /// window keeps showing what was translated instead of going blank.
+    ///
+    /// Reading from another thread is safe enough for display: each line's Translated string
+    /// is replaced atomically and the list itself is fixed once the job starts.
+    /// </summary>
+    public IReadOnlyList<GameFile>? LiveFiles { get; private set; }
+
     public async Task<GameJobResult> RunAsync(
         GameJobOptions opt,
         IProgress<GameProgressReport>? progress,
@@ -125,6 +135,12 @@ public sealed class GameTranslator
         }
 
         result.Files = files.Count;
+
+        // Published before the first request so the preview window has something to read from
+        // the first second of the job — the same reason the book job exposes LiveBlocks at
+        // the very start.
+        LiveFiles = files;
+
         var keys = _cfg.ValidKeys();
         // Workers are limited by keys only when there are several: one key can serve several
         // workers, it just shares the rate limit.

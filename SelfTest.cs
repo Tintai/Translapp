@@ -533,6 +533,19 @@ internal static class SelfTest
 
         var eaw = all.FirstOrDefault(p => p.Id == "eaw");
         Check(eaw is not null, "profil EAW wczytany");
+
+        // The profile's folder is what the glossary is loaded from. Without it the profile
+        // would advertise "słownik, reguły" and the job would read an empty %APPDATA%.
+        Check(eaw?.Folder is { Length: > 0 }, $"profil ma folder ({eaw?.Folder})");
+
+        if (eaw?.Folder is { Length: > 0 } folder)
+        {
+            var fromProfile = Translapp.Core.Glossary.LoadFromFolder(folder);
+            Check(fromProfile.Entries.Count > 0, $"słownik z folderu profilu ({fromProfile.Entries.Count} terminów)");
+            Check(fromProfile.Rules.Count > 0, $"reguły z folderu profilu ({fromProfile.Rules.Count})");
+            Check(fromProfile.Entries.Any(e => e.Source == "CIS" && e.Target == "KNS"),
+                "termin profilu CIS = KNS obecny");
+        }
         Check(eaw is { Split.Enabled: true }, "EAW: dzielenie włączone");
         Check(eaw is { Split.MaxUnit: 1500 }, $"EAW: maxUnit 1500 (jest {eaw?.Split.MaxUnit})");
         Check(eaw is { Split.MaxChars: 4200 }, $"EAW: maxChars 4200 (jest {eaw?.Split.MaxChars})");

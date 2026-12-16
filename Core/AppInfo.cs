@@ -11,7 +11,7 @@ namespace Translapp.Core;
 public static class AppInfo
 {
     public const string Name = "Translapp";
-    public const string Version = "1.22.0";
+    public const string Version = "1.22.1";
 
     /// <summary>
     /// %APPDATA%\Translapp on Windows. On a platform where ApplicationData resolves to an

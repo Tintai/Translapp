@@ -81,16 +81,51 @@ public sealed class Glossary
         return g;
     }
 
+    /// <summary>
+    /// Loads the glossary and rules that ship with a game profile.
+    ///
+    /// A profile folder holds glossary.csv and rules.csv next to its profile.json. Those are
+    /// the game's own terminology — without them the profile's promise of "słownik, reguły"
+    /// is decoration: the job would use whatever happens to be in %APPDATA%, which for a
+    /// fresh install is nothing.
+    ///
+    /// Only when the folder has the file: a profile may ship without one, and then the
+    /// global glossary stays in force.
+    /// </summary>
+    public static Glossary LoadFromFolder(string? folder)
+    {
+        var g = new Glossary();
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return Load();
+
+        var glossary = Path.Combine(folder, "glossary.csv");
+        var rules = Path.Combine(folder, "rules.csv");
+
+        if (!File.Exists(glossary) && !File.Exists(rules)) return Load();
+
+        if (File.Exists(glossary)) g.LoadGlossaryFile(glossary);
+        if (File.Exists(rules)) g.LoadRulesFile(rules);
+
+        // A folder that has only one of the two still needs the other half: fall back to the
+        // global file rather than silently dropping the user's own terminology.
+        if (!File.Exists(glossary)) g.LoadGlossaryFile();
+        if (!File.Exists(rules)) g.LoadRulesFile();
+
+        return g;
+    }
+
     // ---------------------------------------------------------------- glossary.csv
 
-    public void LoadGlossaryFile()
+    public void LoadGlossaryFile() => LoadGlossaryFile(GlossaryPath);
+
+    /// <summary>Loads a glossary from an explicit path (a profile folder, not %APPDATA%).</summary>
+    public void LoadGlossaryFile(string path)
     {
         Entries.Clear();
         try
         {
-            if (!File.Exists(GlossaryPath)) return;
+            if (!File.Exists(path)) return;
 
-            var rows = Csv.ParseFile(GlossaryPath);
+            var rows = Csv.ParseFile(path);
             var skipped = 0;
 
             foreach (var row in rows)
@@ -119,7 +154,7 @@ public sealed class Glossary
             if (skipped > 0)
                 Logger.Warn(global::Translapp.T.Format("glossary.csv: {0} terminów bez tłumaczenia — pomijam je w promptach.", skipped));
 
-            Logger.Info(global::Translapp.T.Format("Słownik: {0} terminów z {1}", Entries.Count, GlossaryPath));
+            Logger.Info(global::Translapp.T.Format("Słownik: {0} terminów z {1}", Entries.Count, path));
         }
         catch (Exception ex)
         {
@@ -146,14 +181,17 @@ public sealed class Glossary
 
     // ---------------------------------------------------------------- rules.csv
 
-    public void LoadRulesFile()
+    public void LoadRulesFile() => LoadRulesFile(RulesPath);
+
+    /// <summary>Loads repair rules from an explicit path (a profile folder).</summary>
+    public void LoadRulesFile(string path)
     {
         Rules.Clear();
         try
         {
-            if (!File.Exists(RulesPath)) return;
+            if (!File.Exists(path)) return;
 
-            var rows = Csv.ParseFile(RulesPath);
+            var rows = Csv.ParseFile(path);
 
             foreach (var row in rows)
             {
@@ -175,7 +213,7 @@ public sealed class Glossary
                 });
             }
 
-            Logger.Info(global::Translapp.T.Format("Reguły: {0} z {1}", Rules.Count, RulesPath));
+            Logger.Info(global::Translapp.T.Format("Reguły: {0} z {1}", Rules.Count, path));
         }
         catch (Exception ex)
         {

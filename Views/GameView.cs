@@ -61,6 +61,18 @@ public sealed class GameView : UserControl
     private GameScanResult? _scan;
     private CancellationTokenSource? _cts;
     private bool _running;
+
+    /// <summary>Translator of the running job; the preview window reads its live file list.</summary>
+    private GameTranslator? _runningTranslator;
+
+    /// <summary>Open preview window — reused instead of stacking a second one.</summary>
+    private LinePreviewWindow? _livePreview;
+
+    /// <summary>
+    /// Files of the last job. Kept after it ends so cancelling does not blank an already open
+    /// preview window.
+    /// </summary>
+    private IReadOnlyList<GameFile>? _lastFiles;
     private Button? _clearSource;
     private Button? _clearOutput;
 
@@ -383,12 +395,21 @@ public sealed class GameView : UserControl
         names.AddRange(_profiles.Select(p => p.Name));
 
         _profileBox.ItemsSource = names;
+
+        // Restore by ID, not by name: the combo holds display names ("Star Wars: Empire at
+        // War") while settings stores the id ("eaw") — comparing the two never matched, so
+        // the profile was never restored after a restart and the tab always showed
+        // "(bez profilu)".
+        var stored = _profiles.FirstOrDefault(p => p.Id == Settings.Current.GameProfileId);
+
         _profileBox.SelectedItem = names.FirstOrDefault(n => n == previous)
-                                  ?? names.FirstOrDefault(n => n == Settings.Current.GameProfileId)
+                                  ?? (stored is not null ? stored.Name : null)
                                   ?? names[0];
 
         if (_profiles.Count == 0)
             UiKit.SetStatus(_profileInfo, T.S("Brak profili gier — utwórz Presets/<Nazwa>/profile.json"));
+        else if (stored is not null)
+            OnProfileSelected();
     }
 
     /// <summary>
@@ -479,11 +500,15 @@ public sealed class GameView : UserControl
         foreach (var c in new Control[]
                  {
                      _langBox, _srcLangBox, _subfolders, _skipTrivial, _resume, _promptBox,
-                     _workers
+                     _workers, _profileBox, _queueAll, _useMemory
                  })
         {
             c.IsEnabled = !busy;
         }
+
+        // The preview stays available while a job runs: watching the lines fill in is the
+        // whole point of it, and it was reachable only after the job ended.
+        if (_scan is not null || _running) _previewButton.IsEnabled = true;
     }
 
     // ---------------------------------------------------------------- actions
@@ -674,7 +699,21 @@ public sealed class GameView : UserControl
 
         try
         {
-            var translator = new GameTranslator(Settings.Current, Glossary.Load());
+            // A profile brings its own glossary and rules. Without this the profile's
+            // "słownik, reguły" would only be a caption: the job would read whatever is in
+            // %APPDATA%, which on a fresh install is empty.
+            var glossary = _activeProfile?.Folder is { Length: > 0 } folder
+                ? Glossary.LoadFromFolder(folder)
+                : Glossary.Load();
+
+            var translator = new GameTranslator(Settings.Current, glossary);
+
+            // Hand the translator over before the first request: the preview window reads its
+            // live file list, and a window opened one second after Start must already see the
+            // job (not just what is on disk).
+            _runningTranslator = translator;
+            _lastFiles = null;
+
             var report = new Progress<GameProgressReport>(p =>
             {
                 _progress.Value = Math.Min(100, p.Percent);
@@ -718,6 +757,11 @@ public sealed class GameView : UserControl
             // output folder, and on Windows the folder cannot be renamed while that handle
             // is alive.
             memory?.Close();
+
+            // Keep the file list: an open preview window must keep showing what was
+            // translated after a cancel instead of going blank.
+            _lastFiles ??= _runningTranslator?.LiveFiles;
+            _runningTranslator = null;
 
             _running = false;
             _startButton.IsEnabled = true;
@@ -847,14 +891,19 @@ public sealed class GameView : UserControl
 
     private async Task PreviewAsync()
     {
-        if (_scan is null) return;
+        // Already open: bring it to the front instead of stacking windows.
+        if (_livePreview is not null)
+        {
+            _livePreview.Activate();
+            return;
+        }
 
-        var selected = _filesList.SelectedItems?.OfType<string>().FirstOrDefault();
-        GameFile? file = null;
-        if (selected is not null)
-            file = _scan.Files.FirstOrDefault(f => selected.StartsWith(f.Name + "   —", StringComparison.Ordinal));
-        file ??= _scan.Files.FirstOrDefault();
+        // A running job has its own live file list, already carrying what was translated —
+        // the preview then follows the job. Without a job the scan is the source and the
+        // window is a plain dialog.
+        var live = _runningTranslator?.LiveFiles ?? _lastFiles;
 
+        var file = PickPreviewFile(live);
         if (file is null)
         {
             _setStatus("Brak pliku do podglądu.", true);
@@ -865,7 +914,7 @@ public sealed class GameView : UserControl
         var output = Path.Combine(_outputBox.Text?.Trim() ?? "", file.Stem + "_" + lang.Code.ToUpperInvariant() + ".txt");
 
         var rows = new List<LinePreviewRow>();
-        var translated = File.Exists(output)
+        var translated = live is null && File.Exists(output)
             ? File.ReadLines(output).ToList()
             : new List<string>();
 
@@ -891,7 +940,56 @@ public sealed class GameView : UserControl
         if (owner is null) return;
 
         var window = new LinePreviewWindow(file.Name, rows);
-        await window.ShowDialog(owner);
+        _livePreview = window;
+        window.Closed += (_, _) => _livePreview = null;
+
+        if (live is not null)
+        {
+            // Live: on every tick the window re-reads the translator's lines and updates only
+            // the rows that changed. Same mechanism the book tab uses.
+            window.EnableLive(all =>
+            {
+                var files = _runningTranslator?.LiveFiles ?? _lastFiles;
+                var current = PickPreviewFile(files);
+                if (current is null) return;
+
+                for (var i = 0; i < all.Count && i < current.Lines.Count; i++)
+                {
+                    var l = current.Lines[i];
+                    all[i].Result = l.Translated;
+                    all[i].HasTranslation = l.Translated.Length > 0;
+                    all[i].State = l.Failed ? "błąd"
+                        : l.Translated.Length > 0 ? "OK"
+                        : l.Skipped ? "—"
+                        : "w toku";
+                }
+            });
+
+            // Non-modal, so the user can keep watching while the job runs.
+            window.Show(owner);
+        }
+        else
+        {
+            await window.ShowDialog(owner);
+        }
+    }
+
+    /// <summary>
+    /// Which file the preview shows: the one selected in the list, or the first of the job.
+    /// The list holds formatted rows ("Name   —   N linii"), so the name is matched by prefix.
+    /// </summary>
+    private GameFile? PickPreviewFile(IReadOnlyList<GameFile>? files)
+    {
+        if (files is null || files.Count == 0) return null;
+
+        var selected = _filesList.SelectedItems?.OfType<string>().FirstOrDefault();
+        if (selected is not null)
+        {
+            var byName = files.FirstOrDefault(f => selected.StartsWith(f.Name + "   —", StringComparison.Ordinal));
+            if (byName is not null) return byName;
+        }
+
+        return files[0];
     }
 
     private void ClearProgress()
