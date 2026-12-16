@@ -98,17 +98,31 @@ public sealed class GameProfile
     };
 
     /// <summary>
-    /// Loads a profile from a folder. Returns null when the folder has no profile.json.
+    /// Loads a profile from a folder. Returns null when the folder holds neither a
+    /// profile.json nor a glossary/rules CSV.
+    ///
+    /// A folder with only glossary.csv and/or rules.csv counts as a profile too — a presets
+    /// set the user dropped in place. profile.json adds the game-specific role, rules and
+    /// splitting on top; without it the profile simply keeps the selected prompt and no
+    /// splitting. Requiring profile.json for every folder made a folder of the user's own
+    /// terminology invisible in the profile list, which is the list people look at first.
     /// </summary>
     public static GameProfile? Load(string folder)
     {
         var path = Path.Combine(folder, "profile.json");
-        if (!File.Exists(path)) return null;
+        var hasGlossary = File.Exists(Path.Combine(folder, "glossary.csv"));
+        var hasRules = File.Exists(Path.Combine(folder, "rules.csv"));
+
+        if (!File.Exists(path) && !hasGlossary && !hasRules) return null;
 
         try
         {
-            var p = JsonSerializer.Deserialize<GameProfile>(File.ReadAllText(path), Json);
-            if (p is null) return null;
+            GameProfile? p = null;
+
+            if (File.Exists(path))
+                p = JsonSerializer.Deserialize<GameProfile>(File.ReadAllText(path), Json);
+
+            p ??= new GameProfile();
 
             p.Folder = folder;
             if (p.Id.Length == 0) p.Id = Path.GetFileName(folder);

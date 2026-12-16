@@ -534,6 +534,21 @@ internal static class SelfTest
         var eaw = all.FirstOrDefault(p => p.Id == "eaw");
         Check(eaw is not null, "profil EAW wczytany");
 
+        // A folder with only glossary.csv / rules.csv is a profile too — a preset the user
+        // dropped in place. Requiring profile.json made the user's own Presets/StarWars
+        // invisible in the profile list, which is the list people look at first.
+        var starwars = all.FirstOrDefault(p => p.Id == "StarWars");
+        if (Directory.Exists(Path.Combine(presets, "StarWars")))
+        {
+            Check(starwars is not null, "folder z samym CSV jest profilem (StarWars)");
+            if (starwars is not null)
+            {
+                var g = Translapp.Core.Glossary.LoadFromFolder(starwars.Folder);
+                Check(g.Entries.Count > 0, $"słownik StarWars wczytany ({g.Entries.Count})");
+                Check(!starwars.Split.Enabled, "profil z CSV nie włącza dzielenia");
+            }
+        }
+
         // The profile's folder is what the glossary is loaded from. Without it the profile
         // would advertise "słownik, reguły" and the job would read an empty %APPDATA%.
         Check(eaw?.Folder is { Length: > 0 }, $"profil ma folder ({eaw?.Folder})");

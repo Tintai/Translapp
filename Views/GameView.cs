@@ -380,8 +380,9 @@ public sealed class GameView : UserControl
     // ---------------------------------------------------------------- game profile
 
     /// <summary>
-    /// Fills the profile list from Profiles/. An empty list is not an error: the game tab then
-    /// works exactly as before, with the plain prompt and no splitting.
+    /// Fills the profile list from Presets/. A folder counts as a profile when it holds a
+    /// profile.json OR a glossary/rules CSV — a preset set the user dropped in place is a
+    /// profile too, just without the game-specific role and splitting.
     /// </summary>
     private void RefreshProfiles()
     {
@@ -402,14 +403,24 @@ public sealed class GameView : UserControl
         // "(bez profilu)".
         var stored = _profiles.FirstOrDefault(p => p.Id == Settings.Current.GameProfileId);
 
+        // Nothing stored (a fresh install, or the folder was just dropped in): pick the first
+        // profile instead of "(bez profilu)". Landing on an empty selection while profiles
+        // exist looks like the program did not find them.
+        var fallback = stored?.Name ?? _profiles.FirstOrDefault()?.Name;
+
         _profileBox.SelectedItem = names.FirstOrDefault(n => n == previous)
-                                  ?? (stored is not null ? stored.Name : null)
+                                  ?? fallback
                                   ?? names[0];
 
         if (_profiles.Count == 0)
             UiKit.SetStatus(_profileInfo, T.S("Brak profili gier — utwórz Presets/<Nazwa>/profile.json"));
-        else if (stored is not null)
+        else
             OnProfileSelected();
+
+        // The name shown in the log is what makes a missing profile diagnosable: if the list
+        // is empty at the user's machine, this line says so before any UI guesswork.
+        Logger.Info(global::Translapp.T.Format("Profile gier: {0} ({1})",
+            _profiles.Count, _profiles.Count == 0 ? "brak" : string.Join(", ", _profiles.Select(p => p.Id))));
     }
 
     /// <summary>
