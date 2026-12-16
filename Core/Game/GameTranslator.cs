@@ -155,14 +155,18 @@ public sealed class GameTranslator
         var gate = new object();
 
         var lang = _cfg.Language(opt.TargetLanguage);
-        var semaphore = new SemaphoreSlim(workers);
         var tasks = new List<Task>();
+
+        // One gate for the whole job, shared by every file. The number the user sets is the
+        // number of requests in flight, full stop: 30 workers means 30 concurrent requests,
+        // not 30 per file (5 files x 30 would be 150 and would just hit the provider's 429).
+        // Inside a file a wave waits for these slots, one per batch.
+        var batchGate = new SemaphoreSlim(workers);
 
         for (var i = 0; i < files.Count; i++)
         {
             var fileIndex = i;
             var file = files[i];
-            await semaphore.WaitAsync(ct).ConfigureAwait(false);
 
             tasks.Add(Task.Run(async () =>
             {
@@ -182,7 +186,7 @@ public sealed class GameTranslator
                             OverallTotal = totalUnits,
                             Stage = p.Stage
                         }),
-                        ct).ConfigureAwait(false);
+                        ct, workers, keys, batchGate).ConfigureAwait(false);
 
                     lock (gate)
                     {
@@ -210,7 +214,8 @@ public sealed class GameTranslator
                 finally
                 {
                     lock (gate) doneUnits += file.Count;
-                    semaphore.Release();
+                    // No semaphore to release: files are not limited any more, only requests are.
+                    // Cancelling the token ends the requests still waiting on the gate.
                 }
             }, ct));
         }
@@ -248,9 +253,27 @@ public sealed class GameTranslator
         public string Stage { get; init; } = "";
     }
 
+    /// <summary>
+    /// Per-batch counters. Kept separate from <see cref="FileOutcome"/> because one batch is
+    /// translated by one worker while several batches run at the same time — a shared counter
+    /// without a lock would lose increments.
+    /// </summary>
+    private sealed class Counters
+    {
+        public int Unsure, Failed, Skipped, FromMemory, SplitLines;
+    }
+
+    private sealed class BatchResult
+    {
+        public int From, Upto;
+        public Counters Counters = new();
+        public bool Cancelled;
+    }
+
     private async Task<FileOutcome> TranslateFileAsync(
         GameFile file, GameJobOptions opt, TargetLanguage lang, string apiKey,
-        Action<StepReport> report, CancellationToken ct)
+        Action<StepReport> report, CancellationToken ct, int workers = 1,
+        IReadOnlyList<string>? keys = null, SemaphoreSlim? batchGate = null)
     {
         var outcome = new FileOutcome { Lines = file.Count };
         var outputPath = Path.Combine(opt.OutputFolder, file.Stem + "_" + lang.Code.ToUpperInvariant() + ".txt");
@@ -272,6 +295,11 @@ public sealed class GameTranslator
                 SourceHash = hash
             };
             progress.Save();
+
+            // A changed source (mod update) used to leave the old record behind, so several
+            // records described the same file. Find now takes the newest, and the stale ones
+            // are removed here so the folder does not grow without end.
+            JobProgress.PruneOthers("game", file.Path, progress);
         }
 
         if (!opt.Resume || progress.Completed)
@@ -323,88 +351,100 @@ public sealed class GameTranslator
         var split = opt.Profile?.Split;
         var splitOn = split is { Enabled: true };
 
+        // No key list passed = one key for every batch; keeps the rotation expression total.
+        keys ??= new[] { apiKey };
+
+        // Batches are translated in WAVES of `workers`, not one after another. The semaphore in
+        // RunAsync only parallelises FILES: with five files and 30 workers, 25 workers sat
+        // idle while a single 11 488-line file was translated batch by batch. Since one file
+        // is the common case (and the biggest one), parallelism has to live inside the file.
+        //
+        // A wave is fully translated before anything is written, and the wave is written in
+        // order — so the output file stays line-for-line identical to the source and the
+        // resume point can never land in the middle of a half-written wave.
         while (index < file.Count)
         {
             ct.ThrowIfCancellationRequested();
 
-            var from = index;
-            var upto = Math.Min(from + batchSize, file.Count);
-            var slice = file.Lines.GetRange(from, upto - from);
+            var waveStart = index;
+            var batches = new List<(int From, int Upto)>();
 
-            // Lines with nothing to translate are copied verbatim, without a request.
-            // A line already in the translation memory is copied from there — no request,
-            // no cost. This is what makes a mod update cheap.
-            var toSend = new List<TextLine>();
-            foreach (var l in slice)
+            for (var b = 0; b < workers && index < file.Count; b++)
             {
-                if (opt.SkipNonTranslatable && !NeedsTranslation(l.Text, _cfg.NoTranslateMarkers))
-                {
-                    l.Translated = l.Text;
-                    l.Skipped = true;
-                    outcome.Skipped++;
-                    continue;
-                }
-
-                var remembered = opt.Memory?.TryGet(file.Name, l.Key, l.Text);
-                if (remembered is not null)
-                {
-                    l.Translated = remembered;
-                    l.Skipped = true;          // nothing left to do for this line
-                    outcome.FromMemory++;
-                    continue;
-                }
-
-                toSend.Add(l);
+                var upto = Math.Min(index + batchSize, file.Count);
+                batches.Add((index, upto));
+                index = upto;
             }
 
-            if (toSend.Count > 0 && splitOn)
-            {
-                // Long lines go through the sentence splitter: each group is a numbered unit,
-                // and the groups of one line are joined back together before the line is written.
-                await TranslateSplitAsync(client, systemPrompt, toSend, file, split!, outcome, ct)
-                    .ConfigureAwait(false);
-            }
-            else if (toSend.Count > 0)
-            {
-                var userPrompt = BuildUserPrompt(toSend);
-                var answer = await client.CompleteAsync(systemPrompt, userPrompt, ct).ConfigureAwait(false);
+            // One client per worker: the shared HttpClient is fine for a single task, but here
+            // several requests are in flight at once and each carries its own key.
+            var results = new BatchResult[batches.Count];
 
-                if (!answer.Ok)
+            var tasks = new List<Task>(batches.Count);
+            for (var i = 0; i < batches.Count; i++)
+            {
+                var slot = i;
+                var (from, upto) = batches[i];
+                var keyForBatch = keys!.Count == 0 ? apiKey : keys[slot % Math.Max(1, keys.Count)];
+
+                tasks.Add(Task.Run(async () =>
                 {
-                    Logger.Error(global::Translapp.T.Format("{0} [linia {1}]: {2}", file.Name, from + 1, answer.Error));
-                    foreach (var l in toSend)
+                    // The gate is taken AROUND the request, not around the thread: the slot is
+                    // what costs money and what the provider counts, so it is held only while
+                    // a request is actually in flight.
+                    var taken = false;
+                    try
                     {
-                        l.Translated = l.Text;
-                        l.Failed = true;
-                        outcome.Failed++;
+                        if (batchGate is not null)
+                        {
+                            await batchGate.WaitAsync(ct).ConfigureAwait(false);
+                            taken = true;
+                        }
+
+                        using var workerClient = new TranslationClient(_cfg, new[] { keyForBatch });
+                        var r = new BatchResult { From = from, Upto = upto };
+
+                        await TranslateBatchAsync(workerClient, systemPrompt, file, from, upto,
+                            opt, split, splitOn, r.Counters, ct).ConfigureAwait(false);
+
+                        results[slot] = r;
                     }
-                }
-                else
-                {
-                    var parsed = ParseAnswer(answer.Text, toSend);
-                    foreach (var l in toSend)
+                    catch (OperationCanceledException)
                     {
-                        if (l.Unsure) outcome.Unsure++;
-                        if (l.Failed) outcome.Failed++;
+                        results[slot] = new BatchResult { From = from, Upto = upto, Cancelled = true };
                     }
-                    if (parsed < toSend.Count)
-                        Logger.Warn(global::Translapp.T.Format("{0} [linia {1}]: model zwrócił {2} z {3} linii — brakujące oznaczone.", file.Name, from + 1, parsed, toSend.Count));
-                }
+                    finally
+                    {
+                        if (taken) batchGate!.Release();
+                    }
+                }, ct));
             }
 
-            // Remember what was translated, so a mod update does not pay for it again.
-            if (opt.Memory is not null)
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+
+            // Cancellation: the batches that finished keep their translations, and the wave is
+            // written up to the last contiguous finished batch — no partial line is lost and
+            // no batch is written twice on resume.
+            var writeTo = waveStart;
+            foreach (var r in results)
             {
-                foreach (var l in toSend)
-                    if (!l.Failed && l.Translated.Length > 0)
-                        opt.Memory.Remember(file.Name, l.Key, l.Text, l.Translated);
+                if (r is null || r.Cancelled) break;
+                if (r.From != writeTo) break;
+
+                outcome.Unsure += r.Counters.Unsure;
+                outcome.Failed += r.Counters.Failed;
+                outcome.Skipped += r.Counters.Skipped;
+                outcome.FromMemory += r.Counters.FromMemory;
+                outcome.SplitLines += r.Counters.SplitLines;
+                writeTo = r.Upto;
             }
 
-            // The whole slice (translated + skipped) is written in the original order.
-            WriteSlice(writer, file, from, upto);
+            ct.ThrowIfCancellationRequested();
+
+            WriteSlice(writer, file, waveStart, writeTo);
             await writer.FlushAsync(ct).ConfigureAwait(false);
 
-            index = upto;
+            index = writeTo;
             outcome.Translated = index - startFrom - outcome.Skipped;
 
             progress.NextUnit = index;
@@ -447,9 +487,87 @@ public sealed class GameTranslator
     /// whole line is marked failed and keeps its original text rather than being written
     /// half-translated — a half sentence in a game is worse than an untranslated one.
     /// </summary>
+    /// <summary>
+    /// Translates one batch of lines: skip / memory first, then either the split path or the
+    /// plain KEY,TEXT one. Keep the batch's own counters — batches run in parallel now.
+    /// </summary>
+    private async Task TranslateBatchAsync(
+        TranslationClient client, string systemPrompt, GameFile file, int from, int upto,
+        GameJobOptions opt, SplitSettings? split, bool splitOn, Counters counters, CancellationToken ct)
+    {
+        var slice = file.Lines.GetRange(from, upto - from);
+
+        // Lines with nothing to translate are copied verbatim, without a request.
+        // A line already in the translation memory is copied from there — no request,
+        // no cost. This is what makes a mod update cheap.
+        var toSend = new List<TextLine>();
+        foreach (var l in slice)
+        {
+            if (opt.SkipNonTranslatable && !NeedsTranslation(l.Text, _cfg.NoTranslateMarkers))
+            {
+                l.Translated = l.Text;
+                l.Skipped = true;
+                counters.Skipped++;
+                continue;
+            }
+
+            var remembered = opt.Memory?.TryGet(file.Name, l.Key, l.Text);
+            if (remembered is not null)
+            {
+                l.Translated = remembered;
+                l.Skipped = true;          // nothing left to do for this line
+                counters.FromMemory++;
+                continue;
+            }
+
+            toSend.Add(l);
+        }
+
+        if (toSend.Count > 0 && splitOn && split is not null)
+        {
+            await TranslateSplitAsync(client, systemPrompt, toSend, file, split, counters, ct)
+                .ConfigureAwait(false);
+        }
+        else if (toSend.Count > 0)
+        {
+            var userPrompt = BuildUserPrompt(toSend);
+            var answer = await client.CompleteAsync(systemPrompt, userPrompt, ct).ConfigureAwait(false);
+
+            if (!answer.Ok)
+            {
+                Logger.Error(global::Translapp.T.Format("{0} [linia {1}]: {2}", file.Name, from + 1, answer.Error));
+                foreach (var l in toSend)
+                {
+                    l.Translated = l.Text;
+                    l.Failed = true;
+                    counters.Failed++;
+                }
+            }
+            else
+            {
+                var parsed = ParseAnswer(answer.Text, toSend);
+                foreach (var l in toSend)
+                {
+                    if (l.Unsure) counters.Unsure++;
+                    if (l.Failed) counters.Failed++;
+                }
+                if (parsed < toSend.Count)
+                    Logger.Warn(global::Translapp.T.Format("{0} [linia {1}]: model zwrócił {2} z {3} linii — brakujące oznaczone.", file.Name, from + 1, parsed, toSend.Count));
+            }
+        }
+
+        // Remember what was translated, so a mod update does not pay for it again.
+        if (opt.Memory is not null)
+        {
+            foreach (var l in toSend)
+                if (!l.Failed && l.Translated.Length > 0)
+                    opt.Memory.Remember(file.Name, l.Key, l.Text, l.Translated);
+        }
+    }
+
     private async Task TranslateSplitAsync(
         TranslationClient client, string systemPrompt, List<TextLine> batch,
-        GameFile file, SplitSettings split, FileOutcome outcome, CancellationToken ct)
+        GameFile file, SplitSettings split, Counters outcome, CancellationToken ct)
     {
         var splitOver = split.EffectiveSplitOver;
 

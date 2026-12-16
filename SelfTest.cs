@@ -40,6 +40,7 @@ internal static class SelfTest
             TestGameProfile();
             TestSentenceSplitter();
             TestTranslationMemory();
+            TestJobProgressNewest();
             TestEpub();
 
             Line("");
@@ -700,9 +701,65 @@ internal static class SelfTest
         Line("");
     }
 
+    /// <summary>
+    /// Find must return the NEWEST record for a path. A changed source (a mod update) creates
+    /// a new record next to the old one; taking whichever the directory enumerates first
+    /// returned the stale record, whose hash no longer matched — so resume started from zero.
+    /// </summary>
+    private static void TestJobProgressNewest()
+    {
+        Line("12. Postęp: najnowszy rekord dla ścieżki");
+
+        var source = Path.Combine(Path.GetTempPath(), "translapp-jp-source.txt");
+        var old = new JobProgress
+        {
+            Id = "game-old-" + Guid.NewGuid().ToString("N")[..8],
+            Kind = "game", SourcePath = source, OutputPath = "x",
+            TotalUnits = 100, NextUnit = 100, SourceHash = "AAAA",
+            UpdatedAt = DateTime.Now.AddMinutes(-10)
+        };
+        var fresh = new JobProgress
+        {
+            Id = "game-new-" + Guid.NewGuid().ToString("N")[..8],
+            Kind = "game", SourcePath = source, OutputPath = "x",
+            TotalUnits = 105, NextUnit = 40, SourceHash = "BBBB",
+            UpdatedAt = DateTime.Now
+        };
+
+        try
+        {
+            AppInfo.EnsureDirs();
+            AppInfo.SaveJson(old.Path, old);
+            AppInfo.SaveJson(fresh.Path, fresh);
+
+            var found = JobProgress.Find("game", source);
+            Check(found is not null, "rekord znaleziony");
+            Check(found?.Id == fresh.Id, $"Find zwraca najnowszy (jest {found?.Id})");
+            Check(found?.NextUnit == 40, $"wznawianie od 40, nie od 100 (jest {found?.NextUnit})");
+
+            // PruneOthers usunie stary rekord, gdy nowy przejmie w porzàdku.
+            JobProgress.PruneOthers("game", source, fresh);
+            var left = JobProgress.All().Where(j => j.SourcePath == source).ToList();
+            Check(left.Count == 1, $"po czyszczeniu zostaje 1 rekord (jest {left.Count})");
+            Check(left[0].Id == fresh.Id, "został nowy rekord");
+        }
+        catch (Exception ex)
+        {
+            Check(false, "postęp: " + ex.Message);
+        }
+        finally
+        {
+            try { if (File.Exists(old.Path)) File.Delete(old.Path); } catch { }
+            try { if (File.Exists(fresh.Path)) File.Delete(fresh.Path); } catch { }
+            try { if (File.Exists(source)) File.Delete(source); } catch { }
+        }
+
+        Line("");
+    }
+
     private static void TestEpub()
     {
-        Line("12. EPUB: odczyt, tłumaczenie znaczników, zapis");
+        Line("13. EPUB: odczyt, tłumaczenie znaczników, zapis");
 
         var src = Path.Combine(Path.GetTempPath(), "translapp-selftest.epub");
         var dst = Path.Combine(Path.GetTempPath(), "translapp-selftest-out.epub");

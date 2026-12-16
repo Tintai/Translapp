@@ -52,15 +52,51 @@ public sealed class JobProgress
         try
         {
             if (!Directory.Exists(AppInfo.JobsDir)) return null;
+
+            // Newest wins. A changed source (a mod update) creates a NEW record next to the
+            // old one, so several files describe the same path. Taking whichever the
+            // directory happens to enumerate first could return the stale record — whose
+            // hash no longer matches — and the job would then start from zero instead of
+            // resuming from the record that is actually current.
             return Directory.EnumerateFiles(AppInfo.JobsDir, "*.json")
                 .Select(p => AppInfo.LoadJson<JobProgress>(p))
                 .Where(j => j is not null && j.Kind == kind)
                 .Select(j => j!)
-                .FirstOrDefault(j => string.Equals(j.SourcePath, sourcePath, StringComparison.OrdinalIgnoreCase));
+                .Where(j => string.Equals(j.SourcePath, sourcePath, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(j => j.UpdatedAt)
+                .FirstOrDefault();
         }
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Removes every record for a source path except <paramref name="keep"/>. A changed source
+    /// used to leave the old record behind, and the directory slowly filled with records that
+    /// described the same file under different hashes.
+    /// </summary>
+    public static void PruneOthers(string kind, string sourcePath, JobProgress keep)
+    {
+        try
+        {
+            if (!Directory.Exists(AppInfo.JobsDir)) return;
+
+            foreach (var p in Directory.EnumerateFiles(AppInfo.JobsDir, "*.json"))
+            {
+                if (p == keep.Path) continue;
+
+                var j = AppInfo.LoadJson<JobProgress>(p);
+                if (j is null || j.Kind != kind) continue;
+                if (!string.Equals(j.SourcePath, sourcePath, StringComparison.OrdinalIgnoreCase)) continue;
+
+                File.Delete(p);
+            }
+        }
+        catch
+        {
+            // Best effort only — a leftover record changes nothing once Find takes the newest.
         }
     }
 
